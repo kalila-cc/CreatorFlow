@@ -159,7 +159,6 @@ export class AccountRunnerController {
   private boundApiKey = "";
   private cachedSettings: ExtensionSettings | null = null;
   private queryStatus: RunnerStatusSnapshot["bilibiliQueryStatus"] = "idle";
-  private queryRegistered = false;
   private readonly queries = new Map<string, AbortController>();
 
   // Concurrent multi-platform active job tracking (serialized strictly per platform)
@@ -268,7 +267,6 @@ export class AccountRunnerController {
   async syncWithSettings(forceReconnect = false): Promise<void> {
     const settings = await this.loadSettings();
     this.cachedSettings = settings;
-    if (!settings.enableBilibiliQuery) this.cancelBilibiliQueries();
 
     if (settings.mode !== "local" || !settings.enableBackgroundRunner) {
       this.disconnect();
@@ -418,56 +416,15 @@ export class AccountRunnerController {
   }
 
   private canQueryBilibili(settings: ExtensionSettings): boolean {
-    return !!settings.enableBilibiliQuery && !!settings.accountId && settings.enableBackgroundRunner &&
+    return !!settings.accountId.trim() && settings.enableBackgroundRunner &&
       isLocalQueryTarget(settings) && settings.accountId === this.boundAccountId &&
       settings.localApiUrl === this.boundApiUrl && settings.localApiKey === this.boundApiKey;
   }
 
   private cancelBilibiliQueries(): void {
-    this.queryRegistered = false;
     for (const controller of this.queries.values()) controller.abort();
     this.queries.clear();
     this.queryStatus = "idle";
-  }
-
-  // Exercise the actual MCP -> registered socket -> browser route, once, on explicit user action.
-  async checkBilibiliQuery(): Promise<RunnerStatusSnapshot> {
-    await this.syncWithSettings();
-    const socket = this.ws;
-    const settings = this.cachedSettings;
-    if (!socket || socket.readyState !== WebSocket.OPEN || !settings || !this.canQueryBilibili(settings)) {
-      return this.getStatus();
-    }
-    if (this.queryStatus === "checking") return this.getStatus();
-    this.queryStatus = "checking";
-    this.emitStatus();
-    try {
-      // Wait for the session acknowledgement. An older server might still use a file.
-      for (let i = 0; !this.queryRegistered && i < 20 && socket === this.ws; i++) {
-        await new Promise(resolve => setTimeout(resolve, 50));
-      }
-      if (socket !== this.ws || !this.queryRegistered || !this.canQueryBilibili(await this.loadSettings())) {
-        throw new Error("Browser query is not registered");
-      }
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (this.boundApiKey) headers.Authorization = "Bearer " + this.boundApiKey;
-      const resp = await fetch(this.boundApiUrl + "/mcp", {
-        method: "POST", headers, credentials: "omit", redirect: "error", signal: AbortSignal.timeout(18_000),
-        body: JSON.stringify({
-          jsonrpc: "2.0", id: "query-check", method: "tools/call",
-          params: { name: "bilibili_search_topics",
-            arguments: { accountId: settings.accountId, keyword: "自然观察", pageSize: 1 } },
-        }),
-      });
-      const result = resp.ok && (await resp.json()).result;
-      if (socket === this.ws && this.queryStatus === "checking") {
-        this.queryStatus = Array.isArray(result?.structuredContent?.topics) ? "ready" : "error";
-      }
-    } catch {
-      if (socket === this.ws && this.queryStatus === "checking") this.queryStatus = "error";
-    }
-    this.emitStatus();
-    return this.getStatus();
   }
 
   private async handleBilibiliQuery(payload: unknown): Promise<void> {
@@ -487,14 +444,15 @@ export class AccountRunnerController {
     this.queries.set(requestId, controller);
     try {
       if (!this.canQueryBilibili(await this.loadSettings()) || controller.signal.aborted) return;
-      this.queryStatus = "checking";
-      this.emitStatus();
       const reply = await queryBilibili(tool, args, controller.signal);
       const current = await this.loadSettings();
       if (controller.signal.aborted || socket !== this.ws || !this.canQueryBilibili(current)) return;
-      this.queryStatus = classifyBilibiliReply(reply);
       respond(reply);
-      this.emitStatus();
+      const status = classifyBilibiliReply(reply);
+      if (status !== this.queryStatus) {
+        this.queryStatus = status;
+        this.emitStatus();
+      }
     } finally {
       if (this.queries.get(requestId) === controller) this.queries.delete(requestId);
     }
@@ -580,12 +538,6 @@ export class AccountRunnerController {
     try {
       const parsed = JSON.parse(raw) as { type?: string; payload?: unknown };
       if (!parsed.type) return;
-      if (parsed.type === "extension.sessions") {
-        const sessions = (parsed.payload as { sessions?: unknown })?.sessions;
-        this.queryRegistered = Array.isArray(sessions) && sessions.some(s =>
-          s?.clientId === this.clientId && s.accountId === this.boundAccountId && s.bilibiliQuery === true);
-        return;
-      }
       if (parsed.type === "bilibili.query") {
         void this.handleBilibiliQuery(parsed.payload).catch(() => {
           this.queryStatus = "error";

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AccountRunnerController } from "../../src/background/runner";
-import { createDefaultExtensionSettings } from "../../src/shared/storage";
+import { createDefaultExtensionSettings, type ExtensionSettings } from "../../src/shared/storage";
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 const result = { code: 0, data: [{ tag: "自然摄影" }] };
@@ -25,11 +25,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function setup(enableBilibiliQuery = true, localApiUrl = "http://127.0.0.1:28650") {
-  const settings = { ...createDefaultExtensionSettings(), accountId: "profile-a", enableBilibiliQuery, localApiUrl };
+async function start(settings: ExtensionSettings) {
   const sockets: MockSocket[] = [];
-  const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => Response.json(result));
-  vi.stubGlobal("fetch", fetch);
   runner = new AccountRunnerController({
     getSettings: async () => ({ ...settings }),
     createWebSocket: () => {
@@ -44,49 +41,48 @@ async function setup(enableBilibiliQuery = true, localApiUrl = "http://127.0.0.1
   });
   await runner.syncWithSettings();
   await runner.sendHelloOrHeartbeat("extension.hello");
+  return sockets;
+}
+
+async function setup(overrides: Partial<ExtensionSettings> = {}) {
+  const settings = { ...createDefaultExtensionSettings(), accountId: "profile-a", ...overrides };
+  const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => Response.json(result));
+  vi.stubGlobal("fetch", fetch);
+  const sockets = await start(settings);
   return { settings, sockets, socket: sockets[0], fetch };
 }
 
 describe("Bilibili browser query runner", () => {
-  it("checks the account-bound MCP route only after the server acknowledges this profile", async () => {
-    const { socket, settings, fetch } = await setup();
-    const session = socket.sent[0].payload;
-    socket.onmessage?.({ data: JSON.stringify({ type: "extension.sessions", payload: { sessions: [session] } }) });
-    fetch.mockResolvedValueOnce(Response.json({ result: { structuredContent: { topics: [] } } }));
-    expect((await runner.checkBilibiliQuery()).bilibiliQueryStatus).toBe("ready");
+  it("automatically advertises queries on connection and restart without making any test requests", async () => {
+    const legacy = { ...createDefaultExtensionSettings(), accountId: "profile-a", enableBilibiliQuery: false };
+    const { socket, fetch } = await setup(legacy);
+    expect(socket.sent[0].payload).toMatchObject({ accountId: "profile-a", bilibiliQuery: true });
+    runner.dispose();
+    const [restored] = await start(legacy);
+    expect(restored.sent[0].payload).toMatchObject({ accountId: "profile-a", bilibiliQuery: true });
+    expect(fetch).not.toHaveBeenCalled();
+    restored.query("first");
+    await tick();
     expect(fetch).toHaveBeenCalledOnce();
-    const [url, options] = fetch.mock.calls[0];
-    expect(url).toBe(settings.localApiUrl + "/mcp");
-    expect(options).toMatchObject({ method: "POST", credentials: "omit", redirect: "error" });
-    expect(JSON.parse(String(options?.body)).params).toEqual({
-      name: "bilibili_search_topics", arguments: { accountId: settings.accountId, keyword: "自然观察", pageSize: 1 },
-    });
+    expect(restored.replies()).toMatchObject([{ requestId: "first", reply: { httpStatus: 200, data: result } }]);
   });
 
-  it("does not trigger the legacy server's query path", async () => {
-    const { socket, fetch } = await setup();
-    socket.onmessage?.({ data: JSON.stringify({ type: "extension.sessions", payload: { sessions: [] } }) });
-    vi.useFakeTimers();
-    try {
-      const pending = runner.checkBilibiliQuery();
-      await vi.advanceTimersByTimeAsync(1100);
-      expect((await pending).bilibiliQueryStatus).toBe("error");
+  it.each([{ enableBackgroundRunner: false }, { mode: "external" }] as const)(
+    "does not connect or probe when the local queue is unavailable (%o)", async settings => {
+      const { sockets, fetch } = await setup(settings);
+      expect(sockets).toHaveLength(0);
       expect(fetch).not.toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it.each([[false, "http://localhost:28650"], [true, "https://example.org"]] as const)(
-    "does not share the browser session without local consent (%s, %s)", async (enabled, url) => {
-      const { socket, fetch } = await setup(enabled, url);
-      expect(socket.sent[0].payload).toMatchObject({ bilibiliQuery: false });
-      socket.query("off");
-      await tick();
-      expect(fetch).not.toHaveBeenCalled();
-      expect(socket.replies()).toMatchObject([{ requestId: "off", reply: { error: "disabled" } }]);
     },
   );
+
+  it("does not expose browser queries to a remote API", async () => {
+    const { socket, fetch } = await setup({ localApiUrl: "https://example.org" });
+    expect(socket.sent[0].payload).toMatchObject({ bilibiliQuery: false });
+    socket.query("off");
+    await tick();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(socket.replies()).toMatchObject([{ requestId: "off", reply: { error: "disabled" } }]);
+  });
 
   it("checks the account in both the request and fresh settings", async () => {
     const { socket, settings, fetch } = await setup();
@@ -122,7 +118,7 @@ describe("Bilibili browser query runner", () => {
     fetch.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     socket.query("pending");
     await tick();
-    if (reason === "disable") settings.enableBilibiliQuery = false;
+    if (reason === "disable") settings.enableBackgroundRunner = false;
     if (reason === "switch") settings.accountId = "profile-b";
     if (reason === "disconnect") socket.close();
     await runner.syncWithSettings();

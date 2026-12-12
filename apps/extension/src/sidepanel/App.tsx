@@ -21,6 +21,7 @@ import {
   createDefaultExtensionSettings,
   getExtensionSettings,
   getSelectedWorkId,
+  isLocalQueryTarget,
   onExtensionSettingsChanged,
   onSelectedWorkIdChanged,
   saveExtensionSettings,
@@ -29,7 +30,6 @@ import {
   type ThemeMode,
 } from "../shared/storage";
 import { subscribeSystemTheme } from "../shared/theme";
-import { BilibiliQueryPanel } from "./components/BilibiliQueryPanel";
 import { TopBar } from "./components/TopBar";
 import { WorkFillView } from "./components/WorkFillView";
 import { WorkSelector } from "./components/WorkSelector";
@@ -466,6 +466,12 @@ export const SidePanelApp: React.FC = () => {
         (activeTab.tabId !== null && j.tabId === activeTab.tabId) ||
         (activeTab.platform !== null && j.platform === activeTab.platform),
     ) ?? activeRunnerJobs[0];
+  const queryStatus =
+    activeTab.platform === "bilibili" && settings.enableBackgroundRunner &&
+    isLocalQueryTarget(settings) && runnerStatus?.enabled && runnerStatus.connected &&
+    runnerStatus.accountId && runnerStatus.accountId === settings.accountId
+      ? runnerStatus.bilibiliQueryStatus
+      : undefined;
 
   return (
     <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
@@ -482,14 +488,13 @@ export const SidePanelApp: React.FC = () => {
         onOpenPlatformUrl={handleOpenPlatformUrl}
       />
 
-      {settings.mode === "local" && (
-        <BilibiliQueryPanel
-          settings={settings}
-          runner={runnerStatus}
-          onSettings={setSettings}
-          onStatus={setRunnerStatus}
-          onOpenOptions={handleOpenOptions}
-        />
+      {(queryStatus === "login" || queryStatus === "blocked") && (
+        <div role="status" className="bg-amber-50 px-3 py-1.5 text-xs text-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
+          {queryStatus === "login" ? "查询话题和标签需登录 B 站。" : "B 站话题和标签查询受限。"}
+          <a href="https://member.bilibili.com/" target="_blank" rel="noopener noreferrer" className="font-medium underline">
+            {queryStatus === "login" ? "前往登录" : "去创作中心处理"}
+          </a>
+        </div>
       )}
 
       {activeRunnerJobs.length > 0 && highlightedRunnerJob && (

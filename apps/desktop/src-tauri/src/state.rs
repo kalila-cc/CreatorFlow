@@ -187,7 +187,7 @@ impl AppState {
         let resolved_account = account_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let opt_in = bilibili_query && resolved_account.is_some();
+        let query_capable = bilibili_query && resolved_account.is_some();
         let resolved_account = resolved_account.unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
 
         let sessions_snapshot = {
@@ -201,7 +201,7 @@ impl AppState {
                 .map(|e| e.info.connected_at.clone())
                 .unwrap_or_else(|| now.clone());
             // Reuse pending requests only for heartbeats on the same socket and account.
-            let queries = opt_in.then(|| previous.and_then(|e| e.queries.clone()).unwrap_or_default());
+            let queries = query_capable.then(|| previous.and_then(|e| e.queries.clone()).unwrap_or_default());
             map.insert(
                 client_id.clone(),
                 ConnectedExtensionEntry {
@@ -211,7 +211,7 @@ impl AppState {
                         platform,
                         url,
                         extension_version,
-                        bilibili_query: opt_in,
+                        bilibili_query: query_capable,
                         connected_at,
                         last_seen_at: now,
                     },

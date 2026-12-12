@@ -50,7 +50,7 @@ async fn announce(ws: &mut Socket, id: &str, account: &str, enabled: bool) {
 }
 
 #[tokio::test]
-async fn only_the_opted_in_socket_can_receive_and_answer_a_query() {
+async fn only_the_paired_query_socket_can_receive_and_answer_a_query() {
     let tmp = tempfile::tempdir().unwrap();
     let (addr, state, listener) = bind_and_start_server(AppConfig {
         host: "127.0.0.1".into(),
@@ -100,7 +100,7 @@ async fn only_the_opted_in_socket_can_receive_and_answer_a_query() {
         })
     };
 
-    // Missing opt-in, an unbound account and an ambiguous profile all fail locally.
+    // Missing query support, an unbound account and an ambiguous profile all fail locally.
     send(
         &mut first,
         "extension.hello",

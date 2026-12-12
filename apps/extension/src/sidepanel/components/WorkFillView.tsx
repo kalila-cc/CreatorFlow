@@ -764,7 +764,7 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
               type="button"
               disabled={isPipelineBusy || uploadingVideo}
               onClick={handleUploadAndFillClick}
-              title="自动检测页面状态：未上传则先传视频并等待传完，已传完则直接智能填充资料"
+              title="自动检测页面状态，按需上传视频并填写资料。已传完则直接填充。"
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 via-violet-600 to-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-md shadow-indigo-500/20 transition hover:brightness-110 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
             >
               {isPipelineBusy ? (

@@ -58,7 +58,7 @@ export interface ActiveRunnerJobSummary {
 
 export interface RunnerStatusSnapshot {
   connected: boolean;
-  bilibiliQueryStatus?: "idle" | "checking" | "ready" | "login" | "blocked" | "error";
+  bilibiliQueryStatus?: "idle" | "ready" | "login" | "blocked" | "error";
   accountId: string;
   accountName: string;
   enabled: boolean;
@@ -163,7 +163,6 @@ export type BackgroundRequest =
       expectedCount: number;
     }
   | { type: "BG_LIST_ACCOUNTS" }
-  | { type: "BG_CHECK_BILIBILI_QUERY" }
   | { type: "BG_GET_RUNNER_STATUS" };
 
 /** Messages handled by the Content Script */
@@ -296,7 +295,6 @@ export interface BackgroundResponseMap {
     errorMessage?: string;
   }>;
   BG_LIST_ACCOUNTS: ApiResponse<Account[]>;
-  BG_CHECK_BILIBILI_QUERY: RunnerStatusSnapshot;
   BG_GET_RUNNER_STATUS: RunnerStatusSnapshot;
 }
 

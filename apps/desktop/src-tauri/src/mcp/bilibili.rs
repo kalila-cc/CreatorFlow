@@ -1,4 +1,4 @@
-//! Read-only creator-center queries routed to one opted-in Chrome profile.
+//! Read-only creator-center queries routed to one paired Chrome profile.
 use crate::state::AppState;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -7,7 +7,7 @@ pub(super) const SEARCH: &str = "bilibili_search_topics";
 pub(super) const TAGS: &str = "bilibili_recommend_tags";
 fn account_field() -> Value {
     json!({"type":"string","minLength":1,"maxLength":128,
-        "description":"CreatorFlow account from list_accounts. Omit only when a single browser has enabled Bilibili queries."})
+        "description":"CreatorFlow account from list_accounts. Omit only when one compatible Chrome profile is connected."})
 }
 
 pub(super) fn search_tool() -> Value {
@@ -165,7 +165,7 @@ fn decode_reply(name: &str, reply: Value) -> Result<Value, Value> {
         return Err(match reason.as_str() {
             Some("timeout") => error("network", "B 站查询超时，请检查网络连接"),
             Some("network") => error("network", "Chrome 无法连接 B 站创作中心"),
-            Some("disabled" | "cancelled") => error("browser", "浏览器查询已停用或连接已变更"),
+            Some("disabled" | "cancelled") => error("browser", "浏览器连接已断开或配对账号已变更"),
             Some("busy") => error("browser", "浏览器正在处理其他查询，请稍后再试"),
             Some("invalidArguments") => error("invalidArguments", "浏览器拒绝了查询参数"),
             _ => error("response", "浏览器未返回有效的 B 站查询结果"),

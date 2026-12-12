@@ -263,7 +263,7 @@ CreatorFlow 完整实现了 **Model Context Protocol (JSON-RPC 2.0)**，兼容�
    - 所有写入操作同步广播 WebSocket 事件（`work.created` / `work.updated` / `work.deleted` / `publish.updated`），打开的桌面端实时刷新。
 2. **原生 Stdio 二进制 (`creatorflow-mcp`)**
    - 严格使用 stdout 传输换行分隔的 JSON-RPC 2.0 报文，日志仅输出至 stderr，绝不污染协议流。
-   - **混合在线优先机制**：优先尝试转发至运行中的本地 HTTP 端点（`CREATORFLOW_API_URL`，默认 `http://127.0.0.1:28650`，短超时探测），以便实时联动桌面 UI；当桌面端未启动时，自动回退在进程内直连本地 SQLite 数据库（`CREATORFLOW_DB_PATH`）完成全部读写操作！
+   - 请求默认优先转发到本机 HTTP MCP 服务（`CREATORFLOW_API_URL`，默认 `http://127.0.0.1:28650`）。服务未运行时，stdio 可直接读写本地 SQLite 作品库。此时没有连接扩展的 WebSocket，B 站查询工具会返回 `browser` 错误。
 
 ### 4.2 支持的 JSON-RPC 方法
 
@@ -297,15 +297,15 @@ CreatorFlow 完整实现了 **Model Context Protocol (JSON-RPC 2.0)**，兼容�
 
 两个只读工具按需将查询参数发往 `member.bilibili.com`。查询不会写入作品、参加活动或启动上传。
 
-**启用浏览器查询**
+**自动使用已配对的浏览器**
 
-1. 同时更新桌面端（或独立服务）和扩展，启动本机服务并开启 HTTP MCP。将 Chrome 配置与创流账号配对，开启「接收桌面端自动发布队列」，确认该账号已启用 B 站。
-2. 在这个 Chrome 配置中登录 [B 站创作中心](https://member.bilibili.com/)，打开创流侧栏的「B 站投稿查询」，点击「启用并检查」。这一步会通过本机 MCP 搜索一次「自然观察」，显示上次查询的结果状态。检查不上传文件。
-3. 日常使用只需保持本机服务及该 Chrome 配置运行，侧栏和投稿页可关闭。若提示登录或风控，请在官网手动处理后点「检查连接」。停用可随时撤销授权。更换创流账号、本机地址或 API Key、关闭后台队列、切换到外部模式也会撤销授权。
+1. 启动本机桌面端或独立服务，保持 HTTP MCP 和扩展的后台队列连接开启。将 Chrome 配置与创流账号配对，确认该账号已启用 B 站。
+2. 在此 Chrome 配置中登录 [B 站创作中心](https://member.bilibili.com/)。配对并连接后即可查询，重启或重连时自动恢复。无需单独启用查询或配置 Cookie 文件。
+3. 正常查询只需要 Chrome 和本机服务运行，侧栏、投稿页均可关闭。实际查询返回登录失效或访问受限时，B 站侧栏提供创作中心链接。请在官网处理后重新发起查询。
 
-查询默认关闭，仅适用于本机地址。Chrome 将当前站点登录信息随正常请求发给 B 站，扩展只回传筛选后的数据或错误。无需 Cookie 文件，也不读取旧文件。可访问本机 MCP 的客户端均可调用已授权的查询，请限制服务访问并配置 API Key。
+配对、启动、心跳和重连不会向 B 站发送测试请求。只有实际调用时，Chrome 才会携带当前网站登录信息向 B 站发起查询。扩展只向本机回传筛选后的结果或错误。可访问本机 MCP 的客户端均可使用此功能，请限制服务访问并配置 API Key。
 
-两个工具都可传 `accountId`（创流账号 ID，可通过 `list_accounts` 获取）。只有一个启用查询的有效连接时可省略。多个有效连接请指定账号，同一账号只在一个 Chrome 配置中启用查询。工具使用这个配置当前登录的 B 站身份。通过 `GET /api/v1/extensions/sessions` 的 `bilibiliQuery` 可查看连接是否启用查询，实际可用性以查询结果为准。
+两个工具都可传 `accountId`（创流账号 ID，可通过 `list_accounts` 获取）。只有一个符合条件的连接时可省略。多个账号同时连接时请明确指定，同一账号只连接一个 Chrome 配置。`GET /api/v1/extensions/sessions` 中的 `bilibiliQuery` 表示扩展支持浏览器查询，实际登录状态以站点响应为准。
 
 **查询与回读**
 
@@ -320,8 +320,8 @@ CreatorFlow 完整实现了 **Model Context Protocol (JSON-RPC 2.0)**，兼容�
 
 - `bilibili_search_topics` 要求 `keyword` 为 1–100 个字符。`pageSize` 为 1–50，默认 10。`offset` 是跳过的条目数，默认 0。返回 `topics[]`、`tips` 和 `pageInfo.{offset,hasMore}`。核对活动规则后将 `topics[].name` 写入 `activityTag`。
 - `bilibili_recommend_tags` 至少需要一个非空字段，`title` 最多 80 个字符，`description` 最多 2000 个字符。可传已知的子分区 ID `subtypeId`（正整数）。返回按原顺序去重的 `tags[]`。选了话题时另选至多 9 个普通标签。
-- 扩展只向上述创作中心的两个固定地址发送 GET 请求，当前接口无需 WBI 签名或 CSRF 参数。接口参考[话题搜索](https://github.com/BACNext/bilibili-API-collect-backup/blob/cfc5fddcc8a94b74d91970bb5b4eaeb349addc47/docs/creativecenter/upload.md#L301-L417)和[标签推荐](https://github.com/BACNext/bilibili-API-collect-backup/blob/cfc5fddcc8a94b74d91970bb5b4eaeb349addc47/docs/creativecenter/upload.md#L807-L902)。
-- 失败时 `result.isError=true`。`structuredContent.kind` 区分 `invalidArguments`、`browser`（未开启、连接中断或账号冲突等）、`network`、`response` 和 `bilibili`。站点错误保留 `httpStatus`、`code`、过滤后的 `message` 和可用的 `requestId`。扩展请求超时 12 秒，服务端等待上限 16 秒。不重试、不跟随重定向。遇到风控请停止调用，在站内处理。
+- 这两个工具只对创作中心的 `/x/vupre/web/topic/search` 和 `/x/vupre/web/tag/recommend` 发送 GET 请求，当前接口无需 WBI 签名或 CSRF 参数。接口参考[话题搜索](https://github.com/BACNext/bilibili-API-collect-backup/blob/cfc5fddcc8a94b74d91970bb5b4eaeb349addc47/docs/creativecenter/upload.md#L301-L417)和[标签推荐](https://github.com/BACNext/bilibili-API-collect-backup/blob/cfc5fddcc8a94b74d91970bb5b4eaeb349addc47/docs/creativecenter/upload.md#L807-L902)。
+- 失败时 `result.isError=true`。`structuredContent.kind` 区分 `invalidArguments`、`browser`（未配对、连接中断或账号冲突等）、`network`、`response` 和 `bilibili`。站点错误保留 `httpStatus`、`code`、过滤后的 `message` 和可用的 `requestId`。扩展请求超时 12 秒，服务端等待上限 16 秒。不重试、不跟随重定向。遇到风控请停止调用，在站内处理。
 
 **预填与人工终审**
 
