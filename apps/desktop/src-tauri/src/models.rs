@@ -581,6 +581,8 @@ pub struct ConnectedExtensionSession {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extension_version: Option<String>,
+    #[serde(default)]
+    pub bilibili_query: bool,
     pub connected_at: String,
     pub last_seen_at: String,
 }

@@ -29,6 +29,7 @@ import {
   type ThemeMode,
 } from "../shared/storage";
 import { subscribeSystemTheme } from "../shared/theme";
+import { BilibiliQueryPanel } from "./components/BilibiliQueryPanel";
 import { TopBar } from "./components/TopBar";
 import { WorkFillView } from "./components/WorkFillView";
 import { WorkSelector } from "./components/WorkSelector";
@@ -480,6 +481,16 @@ export const SidePanelApp: React.FC = () => {
         onOpenOptions={handleOpenOptions}
         onOpenPlatformUrl={handleOpenPlatformUrl}
       />
+
+      {settings.mode === "local" && (
+        <BilibiliQueryPanel
+          settings={settings}
+          runner={runnerStatus}
+          onSettings={setSettings}
+          onStatus={setRunnerStatus}
+          onOpenOptions={handleOpenOptions}
+        />
+      )}
 
       {activeRunnerJobs.length > 0 && highlightedRunnerJob && (
         <div className="border-b border-indigo-200 bg-indigo-50 px-3 py-1.5 text-[11px] font-medium text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-950/60 dark:text-indigo-200">

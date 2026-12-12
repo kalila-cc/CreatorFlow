@@ -297,12 +297,15 @@ CreatorFlow 完整实现了 **Model Context Protocol (JSON-RPC 2.0)**，兼容�
 
 两个只读工具按需将查询参数发往 `member.bilibili.com`。查询不会写入作品、参加活动或启动上传。
 
-**配置登录态**
+**启用浏览器查询**
 
-登录 B 站创作中心后，在浏览器开发者工具的「网络」中刷新页面，从创作中心请求的 Cookie 中复制 `SESSDATA` 原值，保留百分号编码。将 `SESSDATA=<原值>` 单独写入一行 UTF-8 文本，限制为仅自己可读。请勿把 Cookie 放入工具参数、聊天记录或仓库。
+1. 同时更新桌面端（或独立服务）和扩展，启动本机服务并开启 HTTP MCP。将 Chrome 配置与创流账号配对，开启「接收桌面端自动发布队列」，确认该账号已启用 B 站。
+2. 在这个 Chrome 配置中登录 [B 站创作中心](https://member.bilibili.com/)，打开创流侧栏的「B 站投稿查询」，点击「启用并检查」。这一步会通过本机 MCP 搜索一次「自然观察」，显示上次查询的结果状态。检查不上传文件。
+3. 日常使用只需保持本机服务及该 Chrome 配置运行，侧栏和投稿页可关闭。若提示登录或风控，请在官网手动处理后点「检查连接」。停用可随时撤销授权。更换创流账号、本机地址或 API Key、关闭后台队列、切换到外部模式也会撤销授权。
 
-- 默认文件为 Windows 的 `%APPDATA%\CreatorFlow\bilibili.cookie`、macOS 的 `~/Library/Application Support/CreatorFlow/bilibili.cookie` 或 Linux 的 `$XDG_DATA_HOME/CreatorFlow/bilibili.cookie`（通常在 `~/.local/share` 下）。
-- 可用 `CREATORFLOW_BILIBILI_COOKIE_FILE` 指定其他文件。执行查询的进程每次调用时读取文件。Stdio 转发到桌面端时，在桌面端配置。能调用 MCP 的客户端都可使用这份登录态查询，请限制访问并配置 API Key。
+查询默认关闭，仅适用于本机地址。Chrome 将当前站点登录信息随正常请求发给 B 站，扩展只回传筛选后的数据或错误。无需 Cookie 文件，也不读取旧文件。可访问本机 MCP 的客户端均可调用已授权的查询，请限制服务访问并配置 API Key。
+
+两个工具都可传 `accountId`（创流账号 ID，可通过 `list_accounts` 获取）。只有一个启用查询的有效连接时可省略。多个有效连接请指定账号，同一账号只在一个 Chrome 配置中启用查询。工具使用这个配置当前登录的 B 站身份。通过 `GET /api/v1/extensions/sessions` 的 `bilibiliQuery` 可查看连接是否启用查询，实际可用性以查询结果为准。
 
 **查询与回读**
 
@@ -317,8 +320,8 @@ CreatorFlow 完整实现了 **Model Context Protocol (JSON-RPC 2.0)**，兼容�
 
 - `bilibili_search_topics` 要求 `keyword` 为 1–100 个字符。`pageSize` 为 1–50，默认 10。`offset` 是跳过的条目数，默认 0。返回 `topics[]`、`tips` 和 `pageInfo.{offset,hasMore}`。核对活动规则后将 `topics[].name` 写入 `activityTag`。
 - `bilibili_recommend_tags` 至少需要一个非空字段，`title` 最多 80 个字符，`description` 最多 2000 个字符。可传已知的子分区 ID `subtypeId`（正整数）。返回按原顺序去重的 `tags[]`。选了话题时另选至多 9 个普通标签。
-- 两个 GET 请求带创作中心 Referer 和 `SESSDATA`，当前接口无需 WBI 签名或 CSRF 参数。接口参考[话题搜索](https://github.com/BACNext/bilibili-API-collect-backup/blob/cfc5fddcc8a94b74d91970bb5b4eaeb349addc47/docs/creativecenter/upload.md#L301-L417)和[标签推荐](https://github.com/BACNext/bilibili-API-collect-backup/blob/cfc5fddcc8a94b74d91970bb5b4eaeb349addc47/docs/creativecenter/upload.md#L807-L902)。
-- 失败时 `result.isError=true`。`structuredContent.kind` 区分 `invalidArguments`、`configuration`、`network`、`response` 和 `bilibili`。站点错误保留 `httpStatus`、`code`、过滤后的 `message` 和可用的 `requestId`。单次超时 15 秒，不重试、不跟随重定向。遇到风控请停止调用，在站内处理。
+- 扩展只向上述创作中心的两个固定地址发送 GET 请求，当前接口无需 WBI 签名或 CSRF 参数。接口参考[话题搜索](https://github.com/BACNext/bilibili-API-collect-backup/blob/cfc5fddcc8a94b74d91970bb5b4eaeb349addc47/docs/creativecenter/upload.md#L301-L417)和[标签推荐](https://github.com/BACNext/bilibili-API-collect-backup/blob/cfc5fddcc8a94b74d91970bb5b4eaeb349addc47/docs/creativecenter/upload.md#L807-L902)。
+- 失败时 `result.isError=true`。`structuredContent.kind` 区分 `invalidArguments`、`browser`（未开启、连接中断或账号冲突等）、`network`、`response` 和 `bilibili`。站点错误保留 `httpStatus`、`code`、过滤后的 `message` 和可用的 `requestId`。扩展请求超时 12 秒，服务端等待上限 16 秒。不重试、不跟随重定向。遇到风控请停止调用，在站内处理。
 
 **预填与人工终审**
 
@@ -365,6 +368,8 @@ curl -s -X POST http://127.0.0.1:28650/mcp \
 ---
 
 ## 5. WebSocket 实时事件协议 (`GET /ws`)
+
+扩展在 `extension.hello` 和 `extension.heartbeat` 中声明 `bilibiliQuery`。服务仅向选定的连接发送 `bilibili.query`，按原连接、账号和请求 ID 接收 `bilibili.result`。查询参数和结果不会广播到其他连接。
 
 服务端向所有已连接客户端（桌面端 UI & Chrome 扩展）实时广播 JSON 事件：
 

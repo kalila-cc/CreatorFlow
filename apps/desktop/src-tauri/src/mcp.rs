@@ -996,7 +996,7 @@ async fn handle_tools_call(
 
     let outcome: AppResult<Value> = match name {
         bilibili::SEARCH | bilibili::TAGS => {
-            return Ok(match bilibili::query(name, &args).await {
+            return Ok(match bilibili::query(state, name, args).await {
                 Ok(data) => tool_ok(data),
                 Err(error) => {
                     let mut result = tool_err(error.to_string());

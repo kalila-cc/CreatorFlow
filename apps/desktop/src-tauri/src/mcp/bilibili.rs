@@ -1,24 +1,23 @@
-//! Read-only creator-center queries. Credentials stay local to the process serving MCP.
-use std::{collections::HashSet, path::PathBuf, time::Duration};
-
-use reqwest::{
-    header::{HeaderValue, ACCEPT, COOKIE, REFERER},
-    redirect::Policy,
-    Client, Url,
-};
+//! Read-only creator-center queries routed to one opted-in Chrome profile.
+use crate::state::AppState;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 pub(super) const SEARCH: &str = "bilibili_search_topics";
 pub(super) const TAGS: &str = "bilibili_recommend_tags";
-const COOKIE_FILE: &str = "CREATORFLOW_BILIBILI_COOKIE_FILE";
+fn account_field() -> Value {
+    json!({"type":"string","minLength":1,"maxLength":128,
+        "description":"CreatorFlow account from list_accounts. Omit only when a single browser has enabled Bilibili queries."})
+}
 
 pub(super) fn search_tool() -> Value {
     json!({
         "name": SEARCH,
-        "description": "Search Bilibili creator-center topics. Review activity rules before using a topic. Does not join or publish.",
+        "description": "Search Bilibili creator-center topics via the connected Chrome extension. Review activity rules before using a topic. Does not join or publish.",
         "annotations": {"readOnlyHint":true,"openWorldHint":true},
         "inputSchema":{"type":"object","additionalProperties":false,"required":["keyword"],
             "properties":{
+                "accountId":account_field(),
                 "keyword":{"type":"string","minLength":1,"maxLength":100},
                 "pageSize":{"type":"integer","minimum":1,"maximum":50,"default":10},
                 "offset":{"type":"integer","minimum":0,"maximum":u32::MAX,"default":0,"description":"Number of items to skip"}
@@ -29,11 +28,12 @@ pub(super) fn search_tool() -> Value {
 pub(super) fn tags_tool() -> Value {
     json!({
         "name": TAGS,
-        "description": "Send a title, description or both to Bilibili for tag suggestions. Does not change any work.",
+        "description": "Request tag suggestions from Bilibili through the connected Chrome extension. Does not change any work.",
         "annotations": {"readOnlyHint":true,"openWorldHint":true},
         "inputSchema":{"type":"object","additionalProperties":false,
             "anyOf":[{"required":["title"]},{"required":["description"]}],
             "properties":{
+                "accountId":account_field(),
                 "title":{"type":"string","maxLength":80},
                 "description":{"type":"string","maxLength":2000},
                 "subtypeId":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Optional Bilibili subcategory ID"}
@@ -45,21 +45,25 @@ fn error(kind: &str, message: &str) -> Value {
     json!({"kind":kind, "message":message})
 }
 
-// Both documented GETs use SESSDATA. Neither takes w_rid, wts, nor bili_jct.
-// Keep the allowlist and wire names here; never take a URL or headers from MCP.
-fn endpoint(name: &str, args: &Value) -> Result<Url, Value> {
-    let (path, fields) = match name {
-        SEARCH => ("topic/search", ["keyword", "pageSize", "offset"]),
-        TAGS => ("tag/recommend", ["title", "description", "subtypeId"]),
-        _ => return Err(error("invalidArguments", "Unknown Bilibili tool")),
+// Only pass validated tool arguments to the browser. Account selection stays local.
+fn validate(name: &str, mut args: Value) -> Result<(Option<String>, Value), Value> {
+    let invalid = |key: &str| error("invalidArguments", &format!("Missing or invalid {key}"));
+    let params = args.as_object_mut().ok_or_else(|| invalid("arguments"))?;
+    let account = match params.remove("accountId") {
+        None => None,
+        Some(Value::String(id)) if !id.trim().is_empty() && id.chars().count() <= 128 => {
+            Some(id.trim().to_owned())
+        }
+        _ => return Err(invalid("accountId")),
     };
-    let params = args
-        .as_object()
-        .ok_or_else(|| error("invalidArguments", "Expected object"))?;
+    let fields = match name {
+        SEARCH => ["keyword", "pageSize", "offset"],
+        TAGS => ["title", "description", "subtypeId"],
+        _ => return Err(invalid("tool")),
+    };
     if params.keys().any(|key| !fields.contains(&key.as_str())) {
         return Err(error("invalidArguments", "Unexpected argument"));
     }
-    let invalid = |key: &str| error("invalidArguments", &format!("Missing or invalid {key}"));
     let text = |key: &str, max| match params.get(key) {
         None => Ok(""),
         Some(v) => v
@@ -76,78 +80,21 @@ fn endpoint(name: &str, args: &Value) -> Result<Url, Value> {
             .map(Some)
             .ok_or_else(|| invalid(key)),
     };
-    let mut url = Url::parse(&format!("https://member.bilibili.com/x/vupre/web/{path}")).unwrap();
-    {
-        let mut q = url.query_pairs_mut();
-        if name == SEARCH {
-            let keyword = text("keyword", 100)?;
-            if keyword.is_empty() {
-                return Err(invalid("keyword"));
-            }
-            let size = number("pageSize", 1, 50)?.unwrap_or(10);
-            let offset = number("offset", 0, u32::MAX as u64)?.unwrap_or(0);
-            q.append_pair("keywords", keyword)
-                .append_pair("page_size", &size.to_string())
-                .append_pair("offset", &offset.to_string());
-        } else {
-            let title = text("title", 80)?;
-            let description = text("description", 2000)?;
-            if title.is_empty() && description.is_empty() {
-                return Err(invalid("title or description"));
-            }
-            if !title.is_empty() {
-                q.append_pair("title", title);
-            }
-            if !description.is_empty() {
-                q.append_pair("description", description);
-            }
-            if let Some(id) = number("subtypeId", 1, u32::MAX as u64)? {
-                q.append_pair("subtype_id", &id.to_string());
-            }
+    if name == SEARCH {
+        if text("keyword", 100)?.is_empty() {
+            return Err(invalid("keyword"));
         }
-        q.append_pair("t", &chrono::Utc::now().timestamp_millis().to_string());
+        number("pageSize", 1, 50)?;
+        number("offset", 0, u32::MAX as u64)?;
+    } else {
+        let title = text("title", 80)?;
+        let description = text("description", 2000)?;
+        if title.is_empty() && description.is_empty() {
+            return Err(invalid("title or description"));
+        }
+        number("subtypeId", 1, u32::MAX as u64)?;
     }
-    Ok(url)
-}
-
-fn session(raw: &str) -> Result<HeaderValue, Value> {
-    let bad = || {
-        error(
-            "configuration",
-            "Use one raw value or a single SESSDATA=value line in bilibili.cookie",
-        )
-    };
-    let line = raw.trim_start_matches('\u{feff}').trim();
-    if line.contains(['\r', '\n']) {
-        return Err(bad());
-    }
-    let value = line.strip_prefix("SESSDATA=").unwrap_or(line);
-    let unpadded = value.trim_end_matches('=');
-    if unpadded.is_empty()
-        || unpadded.contains('=')
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && !b"\";\\,".contains(&b))
-    {
-        return Err(bad());
-    }
-    let mut header = HeaderValue::from_str(&format!("SESSDATA={value}")).map_err(|_| bad())?;
-    header.set_sensitive(true);
-    Ok(header)
-}
-
-async fn cookie() -> Result<HeaderValue, Value> {
-    let path = std::env::var_os(COOKIE_FILE)
-        .map(PathBuf::from)
-        .or_else(|| dirs::data_dir().map(|dir| dir.join("CreatorFlow/bilibili.cookie")))
-        .ok_or_else(|| error("configuration", "Set CREATORFLOW_BILIBILI_COOKIE_FILE"))?;
-    let raw = tokio::fs::read_to_string(path).await.map_err(|_| {
-        error(
-            "configuration",
-            "Cannot read bilibili.cookie. Check CREATORFLOW_BILIBILI_COOKIE_FILE",
-        )
-    })?;
-    session(&raw)
+    Ok((account, args))
 }
 
 fn public_text(field: &Value) -> Option<&str> {
@@ -166,8 +113,7 @@ fn public_text(field: &Value) -> Option<&str> {
     (!markers.iter().any(|m| lower.contains(m))).then_some(text)
 }
 
-fn parse_response(name: &str, status: u16, body: &[u8]) -> Result<Value, Value> {
-    let raw: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+fn parse_response(name: &str, status: u16, raw: &Value) -> Result<Value, Value> {
     let code = raw["code"].as_i64();
     if !(200..300).contains(&status) || code != Some(0) {
         // Do not return HTML, challenges, upstream credential material or the request URL.
@@ -214,77 +160,56 @@ fn parse_response(name: &str, status: u16, body: &[u8]) -> Result<Value, Value> 
     }
 }
 
-pub(super) async fn query(name: &str, args: &Value) -> Result<Value, Value> {
-    let url = endpoint(name, args)?;
-    let auth = cookie().await?;
-    // A dedicated client prevents forwarding the session on any redirect.
-    let client = Client::builder()
-        .redirect(Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(15))
-        .user_agent(concat!("CreatorFlow/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| error("network", "Cannot initialize Bilibili client"))?;
-    let mut response = client
-        .get(url)
-        .header(REFERER, "https://member.bilibili.com/")
-        .header(ACCEPT, "application/json")
-        .header(COOKIE, auth)
-        .send()
-        .await
-        .map_err(|e| {
-            error(
-                "network",
-                if e.is_timeout() {
-                    "Bilibili request timed out"
-                } else {
-                    "Bilibili connection failed"
-                },
-            )
-        })?;
-    let status = response.status().as_u16();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(
-        |_| json!({"kind":"network","httpStatus":status,"message":"Bilibili body read failed"}),
-    )? {
-        if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
-            return Err(
-                json!({"kind":"response","httpStatus":status,"message":"Bilibili response too large"}),
-            );
-        }
-        bytes.extend_from_slice(&chunk);
+fn decode_reply(name: &str, reply: Value) -> Result<Value, Value> {
+    if let Some(reason) = reply.get("error") {
+        return Err(match reason.as_str() {
+            Some("timeout") => error("network", "B 站查询超时，请检查网络连接"),
+            Some("network") => error("network", "Chrome 无法连接 B 站创作中心"),
+            Some("disabled" | "cancelled") => error("browser", "浏览器查询已停用或连接已变更"),
+            Some("busy") => error("browser", "浏览器正在处理其他查询，请稍后再试"),
+            Some("invalidArguments") => error("invalidArguments", "浏览器拒绝了查询参数"),
+            _ => error("response", "浏览器未返回有效的 B 站查询结果"),
+        });
     }
-    parse_response(name, status, &bytes)
+    let status = reply["httpStatus"]
+        .as_u64()
+        .filter(|s| (100..=599).contains(s))
+        .ok_or_else(|| error("response", "Missing HTTP status"))?;
+    parse_response(name, status as u16, &reply["data"])
+}
+
+pub(super) async fn query(state: &AppState, name: &str, args: Value) -> Result<Value, Value> {
+    let (account, args) = validate(name, args)?;
+    let reply = state
+        .query_bilibili(account.as_deref(), name, &args)
+        .await?;
+    decode_reply(name, reply)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     #[test]
-    fn documented_queries_encode_user_text_and_apply_defaults() {
-        let url = endpoint(SEARCH, &json!({"keyword":" AI & 视频#1 "})).unwrap();
-        assert_eq!(url.scheme(), "https");
-        assert_eq!(url.host_str(), Some("member.bilibili.com"));
-        assert_eq!(url.path(), "/x/vupre/web/topic/search");
-        let q: HashMap<_, _> = url.query_pairs().collect();
-        assert_eq!(q["keywords"], "AI & 视频#1");
-        assert_eq!(q["page_size"], "10");
-        assert_eq!(q["offset"], "0");
-        assert_eq!(q["t"].len(), 13);
-        assert_eq!(q.len(), 4);
-        let url = endpoint(TAGS, &json!({"description":"声音+图像","subtypeId":122})).unwrap();
-        assert_eq!(url.path(), "/x/vupre/web/tag/recommend");
-        let q: HashMap<_, _> = url.query_pairs().collect();
-        assert_eq!(q["description"], "声音+图像");
-        assert_eq!(q["subtype_id"], "122");
-        assert_eq!(q.len(), 3);
+    fn account_is_local_and_only_known_fields_are_relayed() {
+        let (account, args) = validate(
+            SEARCH,
+            json!({"keyword":"自然观察","accountId":"acc-1","pageSize":5}),
+        )
+        .unwrap();
+        assert_eq!(account.as_deref(), Some("acc-1"));
+        assert_eq!(args, json!({"keyword":"自然观察","pageSize":5}));
+        assert_eq!(
+            validate(TAGS, json!({"description":"视频"})).unwrap().0,
+            None
+        );
     }
 
     #[test]
-    fn rejects_invalid_input_before_reading_credentials() {
+    fn rejects_invalid_input_before_dispatch() {
         for (tool, args) in [
+            (SEARCH, json!({"keyword":"x","accountId":" "})),
+            (TAGS, json!({"title":"x","accountId":1})),
             (SEARCH, json!({})),
             (SEARCH, json!({"keyword":" "})),
             (SEARCH, json!({"keyword":"x","offset":-1})),
@@ -296,44 +221,42 @@ mod tests {
             (TAGS, json!({"title":"x","cookie":"other"})),
         ] {
             assert_eq!(
-                endpoint(tool, &args).unwrap_err()["kind"],
+                validate(tool, args).unwrap_err()["kind"],
                 "invalidArguments"
             );
         }
     }
 
     #[test]
-    fn session_preserves_encoding_and_rejects_other_headers() {
-        let header = session("\u{feff}SESSDATA=sample%2Ctest\r\n").unwrap();
-        assert!(header.is_sensitive());
-        assert_eq!(header, session("sample%2Ctest").unwrap());
-        assert_eq!(header, "SESSDATA=sample%2Ctest");
-        for bad in [
-            "",
-            "SESSDATA=",
-            "other=secret",
-            "a; b=secret",
-            "a\r\nX: secret",
+    fn client_errors_are_bounded() {
+        for reason in [
+            "timeout",
+            "network",
+            "disabled",
+            "cancelled",
+            "busy",
+            "invalidArguments",
+            "unexpected",
         ] {
-            let err = session(bad).unwrap_err();
-            assert_eq!(err["kind"], "configuration");
+            let err = decode_reply(TAGS, json!({"error":reason,"message":"secret"})).unwrap_err();
             assert!(!err.to_string().contains("secret"));
         }
+        assert!(decode_reply(SEARCH, json!({})).is_err());
     }
 
     #[test]
     fn keeps_topic_metadata_and_tag_order() {
         let raw = json!({"code":0,"data":{"result":{"page_info":{"offset":6,"has_more":true},
             "topics":[{"id":45,"name":"AI科普","mission_id":9}]}}});
-        let out = parse_response(SEARCH, 200, raw.to_string().as_bytes()).unwrap();
+        let out = parse_response(SEARCH, 200, &raw).unwrap();
         assert_eq!(out["topics"][0]["missionId"], 9);
         assert_eq!(out["pageInfo"], json!({"offset":6,"hasMore":true}));
-        let tags = br#"{"code":0,"data":[{"tag":"B"},{"tag":"A"},{"tag":" B "}]}"#;
+        let tags = json!({"code":0,"data":[{"tag":"B"},{"tag":"A"},{"tag":" B "}]});
         assert_eq!(
-            parse_response(TAGS, 200, tags).unwrap()["tags"],
+            parse_response(TAGS, 200, &tags).unwrap()["tags"],
             json!(["B", "A"])
         );
-        assert!(parse_response(TAGS, 200, br#"{"code":0,"data":{}}"#).is_err());
+        assert!(parse_response(TAGS, 200, &json!({"code":0,"data":{}})).is_err());
     }
 
     #[test]
@@ -341,13 +264,13 @@ mod tests {
         for (status, code) in [(200, -101), (200, -352), (412, -412), (429, -509)] {
             let body =
                 json!({"code":code,"message":"请求受限","request_id":"abc","data":{"secret":true}});
-            let err = parse_response(SEARCH, status, body.to_string().as_bytes()).unwrap_err();
+            let err = parse_response(SEARCH, status, &body).unwrap_err();
             assert_eq!(
                 err,
                 json!({"kind":"bilibili","code":code,"message":"请求受限","httpStatus":status,"requestId":"abc"})
             );
         }
-        let err = parse_response(TAGS, 412, b"<html>secret</html>").unwrap_err();
+        let err = parse_response(TAGS, 412, &json!("<html>secret</html>")).unwrap_err();
         assert_eq!(err["httpStatus"], 412);
         assert!(!err.to_string().contains("secret"));
         for msg in [
@@ -356,7 +279,7 @@ mod tests {
             "<div>secret</div>",
         ] {
             let raw = json!({"code":-352,"msg":msg,"request_id":msg});
-            let err = parse_response(TAGS, 200, raw.to_string().as_bytes()).unwrap_err();
+            let err = parse_response(TAGS, 200, &raw).unwrap_err();
             assert!(!err.to_string().contains("secret"));
         }
     }

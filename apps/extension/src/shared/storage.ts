@@ -23,6 +23,8 @@ export interface ExtensionSettings {
   accountName: string;
   /** Keep a lightweight background runner WS connected so Desktop Publish Queue can dispatch jobs to this Chrome Profile */
   enableBackgroundRunner: boolean;
+  /** Per-profile opt-in for two read-only tools. Reset when the local pairing changes. */
+  enableBilibiliQuery?: boolean;
   externalApi: ExternalApiConfig;
   customSelectors: CustomSelectorsMap;
   fillOptions: FillOptions;
@@ -44,6 +46,7 @@ export function createDefaultExtensionSettings(): ExtensionSettings {
     accountId: DEFAULT_ACCOUNT_ID,
     accountName: "默认账号",
     enableBackgroundRunner: true,
+    enableBilibiliQuery: false,
     externalApi: {
       enabled: false,
       baseUrl: "",
@@ -87,6 +90,7 @@ function mergeSettings(raw: Partial<ExtensionSettings> | undefined): ExtensionSe
         ? raw.accountName.trim()
         : defaults.accountName,
     enableBackgroundRunner: raw.enableBackgroundRunner !== false,
+    enableBilibiliQuery: raw.enableBilibiliQuery === true,
     externalApi: {
       ...defaults.externalApi,
       ...(raw.externalApi ?? {}),
@@ -119,6 +123,34 @@ export async function getExtensionSettings(): Promise<ExtensionSettings> {
   return mergeSettings(result[SETTINGS_STORAGE_KEY] as Partial<ExtensionSettings> | undefined);
 }
 
+export function isLocalQueryTarget(settings: ExtensionSettings): boolean {
+  try {
+    const u = new URL(settings.localApiUrl);
+    return settings.mode === "local" && ["http:", "https:"].includes(u.protocol) &&
+      ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname) &&
+      !u.username && !u.password && !u.search && !u.hash && u.pathname === "/";
+  } catch {
+    return false;
+  }
+}
+
+function samePairing(a: ExtensionSettings, b: ExtensionSettings): boolean {
+  return a.accountId === b.accountId && a.localApiUrl === b.localApiUrl &&
+    a.localApiKey === b.localApiKey && a.mode === b.mode;
+}
+
+export async function setBilibiliQueryEnabled(
+  expected: ExtensionSettings, enabled: boolean,
+): Promise<ExtensionSettings> {
+  const current = await getExtensionSettings();
+  if (enabled && (!samePairing(current, expected) || !isLocalQueryTarget(current) || !current.enableBackgroundRunner)) {
+    throw new Error("本机连接或绑定账号已变更，请重新确认");
+  }
+  const next = { ...current, enableBilibiliQuery: enabled };
+  await chrome.storage.local.set({ [SETTINGS_STORAGE_KEY]: next });
+  return next;
+}
+
 export async function saveExtensionSettings(
   patch: Partial<ExtensionSettings>,
 ): Promise<ExtensionSettings> {
@@ -143,6 +175,9 @@ export async function saveExtensionSettings(
       patch.customSelectors !== undefined ? patch.customSelectors : current.customSelectors,
   });
 
+  // A stale options page must not re-enable access after the user turned it off.
+  next.enableBilibiliQuery = !!current.enableBilibiliQuery && samePairing(current, next) &&
+    next.enableBackgroundRunner && isLocalQueryTarget(next);
   if (typeof chrome !== "undefined" && chrome.storage?.local) {
     await chrome.storage.local.set({ [SETTINGS_STORAGE_KEY]: next });
   }

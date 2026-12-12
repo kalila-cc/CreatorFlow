@@ -1251,6 +1251,13 @@ async function handleMessage(
       }
     }
 
+    case "BG_CHECK_BILIBILI_QUERY": {
+      if (sender?.url !== chrome.runtime.getURL("sidepanel.html")) {
+        throw new Error("请从创流侧栏检查连接");
+      }
+      return runner.checkBilibiliQuery();
+    }
+
     case "BG_GET_RUNNER_STATUS": {
       return runner.getStatus();
     }

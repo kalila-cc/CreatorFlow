@@ -55,7 +55,7 @@ A stdio binary, `creatorflow-mcp`, ships with the app and also works when the ap
 
 ## Privacy
 
-Your database and media stay on your machine, and the code contains no analytics or telemetry. The local API listens on `127.0.0.1` by default. The optional [Bilibili MCP tools](docs/API.md#b-站投稿话题与推荐标签) read a local session file and send the supplied keyword, title, description or subcategory ID to `member.bilibili.com` only when invoked. The extension asks for access to all sites because it can pull works from a custom external API of your choice; without that, it only talks to the local desktop app and acts only on the five platforms' creator pages.
+Your database and media stay on your machine, and the code contains no analytics or telemetry. The local API listens on `127.0.0.1` by default. The optional [Bilibili MCP tools](docs/API.md#b-站投稿话题与推荐标签) use your signed-in Chrome profile after you enable queries in the side panel. Only query parameters are sent to `member.bilibili.com` on demand. No cookie file is required. The extension asks for access to all sites because it can pull works from a custom external API of your choice. Bilibili queries use the existing creator-center host permission.
 
 ## Disclaimer
 
