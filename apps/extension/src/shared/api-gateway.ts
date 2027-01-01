@@ -567,6 +567,7 @@ export async function streamWorkVideoToTab(
   work: Work,
   sendToTab: <TResp>(msg: ContentRequest) => Promise<TResp>,
   onProgress?: (sentBytes: number, totalBytes: number) => void,
+  replacementToken?: string,
 ): Promise<StreamVideoToTabResult> {
   const rawPath = work.common.video.localPath?.trim() ?? "";
   if (!rawPath) {
@@ -577,6 +578,9 @@ export async function streamWorkVideoToTab(
   let headers: Record<string, string> | undefined;
   const isRemoteUrl = /^https?:\/\//i.test(rawPath);
 
+  if (replacementToken && (settings.mode !== "local" || isRemoteUrl || !/^[a-f0-9-]{36}$/.test(replacementToken))) {
+    return { ok: false, warning: "Invalid replacement transfer" };
+  }
   if (settings.mode === "local" && !isRemoteUrl) {
     if (work.common.video.sizeBytes && work.common.video.sizeBytes > MAX_INLINE_VIDEO_BYTES) {
       return {
@@ -586,6 +590,7 @@ export async function streamWorkVideoToTab(
     }
     const client = createLocalClient(settings);
     assetUrl = client.getAssetUrl(work.id, "video");
+    if (replacementToken) assetUrl = assetUrl.replace(/\/video$/, "/replacement-" + replacementToken);
     headers = {};
     if (settings.localApiKey.trim()) {
       headers.Authorization = `Bearer ${settings.localApiKey.trim()}`;

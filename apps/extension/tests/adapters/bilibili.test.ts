@@ -477,6 +477,32 @@ describe("bilibiliAdapter", () => {
     return { live, ctx, work, title, desc, tagInput };
   }
 
+  it.each(["ok", "missing canvas", "sync stuck"])("refills only independent cover slots (%s)", async mode => {
+    const { live, ctx, title } = uploadForm();
+    ctx.review = { fields: new Set(["cover"]), appendTags: true, assertCurrent: vi.fn() };
+    ctx.options.uploadCover = true;
+    ctx.fourByThreeCoverAsset = createDummyImageAsset("new-4x3.jpg");
+    ctx.landscapeCoverAsset = createDummyImageAsset("new-16x9.jpg");
+    title.value = "手改标题";
+    document.querySelector(".cover-empty-pill")!.addEventListener("click", () => {
+      if (mode === "missing canvas") document.querySelector("#editor_16_9")!.remove();
+      if (mode === "sync stuck") {
+        const sync = document.querySelector(".sync-checkbox")!;
+        sync.classList.add("bcc-checkbox-checked");
+        sync.addEventListener("click", event => event.stopImmediatePropagation(), true);
+      }
+    });
+    const report = await bilibiliAdapter.fill(ctx);
+    expect(report.steps).toMatchObject([{ step: "cover", status: mode === "ok" ? "success" : "warning" }]);
+    expect(live.state.coverSaved).toBe(mode === "ok");
+    if (mode === "ok") {
+      expect(live.state.cover4x3File).toBe("new-4x3.jpg");
+      expect(live.state.cover16x9File).toBe("new-16x9.jpg");
+    }
+    expect(title.value).toBe("手改标题");
+    expect(live.state.publishClicks).toBe(0);
+  });
+
   it.each(["late", "stuck", "disabled", "publish"])(
     "waits for a stable cover action after the topic and never repeats a save (%s)", async mode => {
       vi.useFakeTimers();
@@ -517,6 +543,49 @@ describe("bilibiliAdapter", () => {
         vi.useRealTimers();
       }
     });
+
+  it("replaces existing multiline descriptions without queuing a second asynchronous paste", async () => {
+    const { ctx, desc, live, work } = uploadForm();
+    ctx.bilibiliEdits = undefined;
+    ctx.review = { fields: new Set(["description"]), appendTags: true, assertCurrent: vi.fn() };
+    desc.innerHTML = "<p>旧文</p>";
+    work.common.description = "测试开头\n\n完整的原文";
+    const paste = vi.fn(() => setTimeout(() => { desc.textContent = "原文"; }, 0));
+    desc.addEventListener("paste", paste);
+    const result = await bilibiliAdapter.fill(ctx);
+    expect(result.steps[0].status).toBe("success");
+    expect(desc.textContent).toBe("测试开头完整的原文");
+    expect(paste).not.toHaveBeenCalled();
+    expect(live.state.publishClicks).toBe(0);
+  });
+
+  it("removes only the blank line between two existing description paragraphs", async () => {
+    const { ctx, desc, work, live } = uploadForm();
+    ctx.bilibiliEdits = undefined;
+    ctx.review = { fields: new Set(["description"]), appendTags: true, assertCurrent: vi.fn() };
+    desc.innerHTML = "<p>提问</p><p><br></p><p>正文</p>";
+    work.common.description = "提问\n正文";
+    const changed = vi.fn();
+    desc.addEventListener("input", changed);
+    const report = await bilibiliAdapter.fill(ctx);
+    expect(report.steps[0]).toMatchObject({ step: "description", status: "success" });
+    expect(Array.from(desc.children, el => el.textContent)).toEqual(["提问", "正文"]);
+    await bilibiliAdapter.fill(ctx);
+    expect(changed).toHaveBeenCalledOnce();
+    expect(live.state.publishClicks).toBe(0);
+  });
+
+  it("detects delayed description truncation without repeating the write", async () => {
+    const { ctx, desc } = uploadForm();
+    ctx.bilibiliEdits = undefined;
+    ctx.review = { fields: new Set(["description"]), appendTags: true, assertCurrent: vi.fn() };
+    const changed = vi.fn(() => queueMicrotask(() => { desc.textContent = "只剩末尾"; }));
+    desc.addEventListener("input", changed);
+    const report = await bilibiliAdapter.fill(ctx);
+    expect(changed).toHaveBeenCalledOnce();
+    expect(report.steps[0]).toMatchObject({ step: "description", status: "warning" });
+    expect(desc.textContent).toBe("只剩末尾");
+  });
 
   it("overlaps only metadata with upload, then verifies once and applies the AI statement", async () => {
     const { live, ctx, work, title, desc, tagInput } = uploadForm();

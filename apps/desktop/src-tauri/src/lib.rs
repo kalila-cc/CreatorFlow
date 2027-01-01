@@ -10,6 +10,7 @@ pub mod openapi;
 pub mod scheduler;
 pub mod server;
 pub mod state;
+pub mod updates;
 
 use std::net::SocketAddr;
 

@@ -45,6 +45,10 @@ export interface SetNativeInputOptions {
 
 export interface SetRichTextOptions {
   append?: boolean;
+  /** For editors that handle paste asynchronously after a fallback write. */
+  skipPaste?: boolean;
+  /** Preserve paragraph boundaries when checking a full replacement. */
+  readValue?: (editor: HTMLElement) => string;
 }
 
 /**
@@ -1156,6 +1160,10 @@ export function setRichTextValue(
   };
 
   const didApply = (): boolean => {
+    if (!append && opts.readValue) {
+      const actual = stripZeroWidthAndNbsp(opts.readValue(el));
+      return actual.replace(/\r\n/g, "\n") === normalizedText.replace(/\r\n/g, "\n");
+    }
     const current = stripZeroWidthAndNbsp(el.textContent ?? "");
     if (!append) {
       if (normalizedText.length === 0) return current.length === 0;
@@ -1204,7 +1212,7 @@ export function setRichTextValue(
   selectRange();
 
   // Tier 1: Synthetic ClipboardEvent('paste') for Draft.js / ProseMirror / TipTap / Slate
-  if (typeof ClipboardEvent !== "undefined" && typeof DataTransfer !== "undefined") {
+  if (!opts.skipPaste && typeof ClipboardEvent !== "undefined" && typeof DataTransfer !== "undefined") {
     try {
       const dt = new DataTransfer();
       dt.setData("text/plain", text);

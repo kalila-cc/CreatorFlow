@@ -509,6 +509,7 @@ describe("AccountRunnerController — Multi-Platform Concurrency & Resilience", 
       }
       const expected = ["PREFILL_BILIBILI", mode === "review" ? "EXECUTE_FILL" : "CANCEL_BILIBILI_PREFILL"];
       expect(actions.map(m => m.type)).toEqual(expected);
+      if (mode === "review") expect(actions[1]).toMatchObject({ reviewJobId: job.id });
       expect(noInjection).toEqual(expected);
       expect(new Set(actions.map(m => "runId" in m && m.runId)).size).toBe(1);
       expect(ws.jobProgressFrames().some(f => f.status === "ready_to_publish")).toBe(mode === "review");

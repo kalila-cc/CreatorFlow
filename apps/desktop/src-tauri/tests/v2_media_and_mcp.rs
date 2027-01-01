@@ -628,6 +628,9 @@ async fn test_mcp_streamable_http_full_toolset_resources_prompts_and_auth() {
     for expected in [
         "bilibili_search_topics",
         "bilibili_recommend_tags",
+        "bilibili_inspect_form",
+        "bilibili_refill_form",
+        "bilibili_replace_video",
         "get_health",
         "list_works",
         "get_work",
@@ -655,7 +658,7 @@ async fn test_mcp_streamable_http_full_toolset_resources_prompts_and_auth() {
     }
 
     // Invalid Bilibili input must fail locally, even on machines with a configured session.
-    for name in ["bilibili_search_topics", "bilibili_recommend_tags"] {
+    for name in ["bilibili_search_topics", "bilibili_recommend_tags", "bilibili_inspect_form", "bilibili_refill_form", "bilibili_replace_video"] {
         let (st, rpc) = post_json(
             &app,
             "/mcp",

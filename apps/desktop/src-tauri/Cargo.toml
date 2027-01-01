@@ -1,6 +1,6 @@
 [package]
 name = "creatorflow"
-version = "0.2.2"
+version = "0.2.3"
 description = "CreatorFlow (创流) — Local desktop studio & HTTP/WS API server for multi-platform Chinese video creators"
 authors = ["CreatorFlow Team"]
 license = "MIT"
@@ -33,7 +33,8 @@ chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
@@ -44,7 +45,7 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "limit"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(windows)'.dependencies]
 # Native file / folder pickers on Windows (macOS uses osascript)

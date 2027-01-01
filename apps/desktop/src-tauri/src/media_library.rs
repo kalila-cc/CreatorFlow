@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use tokio::process::Command;
 
 use crate::error::{AppError, AppResult};
-use crate::media::{find_binary, probe_video, sanitize_extension};
+use crate::media::{probe_video, sanitize_extension};
 use crate::models::{
     expand_tilde_path, AppSettings, MediaFolderStructure, MediaLibraryStats, MediaStorageMode,
     MigrateMediaRequest, MigrateMediaResponse, PatchWorkRequest, PickDirResponse,
@@ -792,44 +792,62 @@ fn is_image_ext(ext: &str) -> bool {
     matches!(ext, "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "heic")
 }
 
+fn installed_mcp(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let name = format!("creatorflow-mcp{}", std::env::consts::EXE_SUFFIX);
+    let sibling = dir.join(&name);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    // A managed worker lives under <installation>/servers/<digest>/.
+    let parent = dir.parent()?;
+    if parent.file_name() == Some(OsStr::new("servers")) {
+        let root = parent.parent()?;
+        let launcher_peer = root.join(&name);
+        if root.join("active.json").is_file() && launcher_peer.is_file() {
+            return Some(launcher_peer);
+        }
+    }
+    // Also support a stand-alone helper distributed alongside a macOS bundle.
+    if dir.ends_with("Contents/MacOS") {
+        return dir
+            .ancestors()
+            .skip(3)
+            .take(3)
+            .map(|p| p.join(&name))
+            .find(|p| p.is_file());
+    }
+    None
+}
+
 pub fn find_mcp_binary() -> Option<String> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("creatorflow-mcp");
-            if sibling.is_file() {
-                return Some(sibling.to_string_lossy().to_string());
-            }
-            // Inside CreatorFlow.app/Contents/MacOS/creatorflow -> check target/release/creatorflow-mcp
-            if let Some(bundle_root) = dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent())
-            {
-                for candidate in [
-                    bundle_root.join("creatorflow-mcp"),
-                    bundle_root.parent().map(|p| p.join("creatorflow-mcp")).unwrap_or_default(),
-                    bundle_root
-                        .parent()
-                        .and_then(|p| p.parent())
-                        .map(|p| p.join("creatorflow-mcp"))
-                        .unwrap_or_default(),
-                ] {
-                    if candidate.is_file() {
-                        return Some(candidate.to_string_lossy().to_string());
-                    }
-                }
-            }
-        }
-    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| installed_mcp(&exe))
+        .or_else(|| {
+            let name = format!("creatorflow-mcp{}", std::env::consts::EXE_SUFFIX);
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(&name))
+                .find(|p| p.is_file())
+        })
+        .map(|p| p.to_string_lossy().into_owned())
+}
 
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for candidate in [
-        manifest_dir.join("target/release/creatorflow-mcp"),
-        manifest_dir.join("target/debug/creatorflow-mcp"),
-    ] {
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().to_string());
-        }
-    }
-
-    find_binary("creatorflow-mcp").map(|p| p.to_string_lossy().to_string())
+#[test]
+fn mcp_follows_the_installation_when_moved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("new location");
+    let dir = root.join("servers/build");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("worker");
+    let name = format!("creatorflow-mcp{}", std::env::consts::EXE_SUFFIX);
+    std::fs::write(root.join(&name), []).unwrap();
+    assert_eq!(installed_mcp(&exe), None);
+    std::fs::write(root.join("active.json"), "{}").unwrap();
+    assert_eq!(installed_mcp(&exe), Some(root.join(&name)));
+    std::fs::write(dir.join(&name), []).unwrap();
+    assert_eq!(installed_mcp(&exe), Some(dir.join(name)));
 }
 
 pub fn compute_media_stats_sync(

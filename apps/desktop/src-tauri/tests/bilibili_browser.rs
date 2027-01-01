@@ -177,3 +177,259 @@ async fn only_the_paired_query_socket_can_receive_and_answer_a_query() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn form_tools_are_bound_to_one_ready_review_job_and_never_enqueue() {
+    use creatorflow_lib::models::{
+        CreateWorkRequest, EnqueuePublishJobsRequest, JobProgressUpdate, PatchWorkRequest,
+        PlatformId, PublishJobStatus,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (addr, state, listener) = bind_and_start_server(AppConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        allow_seed: false,
+        db_path: tmp.path().join("test.db"),
+        media_dir: tmp.path().join("media"),
+    })
+    .await
+    .unwrap();
+    let db = state.db.clone();
+    let video = tmp.path().join("demo.mp4");
+    std::fs::write(&video, b"abc").unwrap();
+    let work = db
+        .create_work(CreateWorkRequest {
+            common: json!({"title":"Original","video":{"localPath":video,"fileName":"demo.mp4","sizeBytes":3}}),
+            ..Default::default()
+        })
+        .unwrap();
+    let job = db
+        .enqueue_publish_jobs(EnqueuePublishJobsRequest {
+            work_ids: vec![work.id.clone()],
+            platforms: Some(vec![PlatformId::Bilibili]),
+            ..Default::default()
+        })
+        .unwrap()
+        .jobs
+        .remove(0);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    announce(&mut ws, "review", DEFAULT_ACCOUNT_ID, true).await;
+    let call = |name: &str, arguments: Value| {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        tokio::spawn(async move {
+            let reply: Value = reqwest::Client::new()
+                .post(format!("http://{addr}/mcp"))
+                .timeout(Duration::from_secs(4))
+                .json(&req)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            reply["result"]["structuredContent"].clone()
+        })
+    };
+    let inspect = "bilibili_inspect_form";
+    let refill = "bilibili_refill_form";
+    let target = json!({"jobId":job.id});
+    for bad in [
+        json!({"jobId":job.id,"fields":[]}),
+        json!({"jobId":job.id,"fields":["publish"]}),
+        json!({"jobId":job.id,"fields":["tags","tags"]}),
+        json!({"jobId":job.id,"fields":["title"],"tagMode":"replace"}),
+        json!({"jobId":job.id,"fields":["tags"],"tabId":23}),
+        json!({"jobId":job.id,"fields":["tags"],"reconnect":true}),
+        json!({"jobId":job.id,"fields":["title"],"overrides":{"video":"other.mp4"}}),
+        json!({"jobId":job.id,"fields":["tags"],"overrides":{"title":"Test"}}),
+        json!({"jobId":job.id,"fields":["cover"],"overrides":{"cover":"test"}}),
+    ] {
+        assert_eq!(call(refill, bad).await.unwrap()["kind"], "invalidArguments");
+    }
+    assert_eq!(call(inspect, target.clone()).await.unwrap()["kind"], "job");
+    let ready = db
+        .update_publish_job_progress(JobProgressUpdate {
+            job_id: job.id.clone(),
+            status: PublishJobStatus::ReadyToPublish,
+            tab_id: Some(42),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        call(inspect, target.clone()).await.unwrap()["kind"],
+        "browser"
+    );
+    send(&mut ws, "extension.heartbeat", json!({
+        "clientId":"review","accountId":DEFAULT_ACCOUNT_ID,"bilibiliQuery":true,"bilibiliForm":true
+    })).await;
+    sync(&mut ws).await;
+
+    let snapshot = json!({"title":"Original","videoReady":true,"coverReady":true,"other":"not exposed",
+            "replacement":{"available":true,"extra":"ignore old extension diagnostics"}});
+    let check = call(inspect, target);
+    let frame = receive(&mut ws, "bilibili.form").await;
+    assert_eq!(
+        frame["args"],
+        json!({"jobId":job.id,"workId":work.id,"tabId":42})
+    );
+    send(
+        &mut ws,
+        "bilibili.result",
+        json!({
+            "requestId":frame["requestId"],"accountId":DEFAULT_ACCOUNT_ID,"reply":{"form":snapshot}
+        }),
+    )
+    .await;
+    let data = check.await.unwrap();
+    assert_eq!(data["form"]["title"], "Original");
+    assert!(data["form"].get("other").is_none());
+    assert_eq!(data["form"]["replacement"], json!({"available":true}));
+    let connect = call(inspect, json!({"jobId":job.id,"reconnect":true}));
+    let frame = receive(&mut ws, "bilibili.form").await;
+    assert_eq!(
+        frame["args"]["identity"]["hashes"][0],
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert!(frame["args"]["identity"].get("title").is_none());
+    send(
+        &mut ws,
+        "bilibili.result",
+        json!({
+            "requestId":frame["requestId"],"accountId":DEFAULT_ACCOUNT_ID,
+            "reply":{"form":snapshot,"reconnected":true,"sourceMatch":"content"}
+        }),
+    )
+    .await;
+    let response = connect.await.unwrap();
+    assert_eq!(response["sourceMatch"], "content");
+    assert!(response.get("identity").is_none());
+    db.patch_work(
+        &work.id,
+        PatchWorkRequest {
+            common: Some(json!({"title":"Revised"})),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let write = call(
+        refill,
+        json!({"jobId":job.id,"fields":["title"],"overrides":{"title":"Test only"}}),
+    );
+    let frame = receive(&mut ws, "bilibili.form").await;
+    assert_eq!(frame["args"]["work"]["common"]["title"], "Revised");
+    assert_eq!(
+        frame["args"]["work"]["platforms"]["bilibili"]["titleOverride"],
+        "Test only"
+    );
+    assert!(db
+        .get_work(&work.id)
+        .unwrap()
+        .platforms
+        .bilibili
+        .title_override
+        .is_none());
+    assert_eq!(frame["args"]["tagMode"], "append");
+    assert_eq!(frame["args"]["fields"], json!(["title"]));
+    send(&mut ws,"bilibili.result",json!({
+        "requestId":frame["requestId"],"accountId":DEFAULT_ACCOUNT_ID,
+        "reply":{"form":{"title":"Revised","videoReady":true,"coverReady":true},"fillReport":{
+            "workId":work.id,"platform":"bilibili","startedAt":"start","finishedAt":"end",
+            "successCount":1,"warningCount":0,"errorCount":0,
+            "steps":[{"step":"title","label":"Title","status":"success","message":"OK","durationMs":1}]
+        }}
+    })).await;
+    let result = write.await.unwrap();
+    assert_eq!(result["fillReport"]["successCount"], 1);
+    assert_eq!(result["form"]["title"], "Revised");
+    let replace = "bilibili_replace_video";
+    let candidate = tmp.path().join("new.mp4");
+    let bytes = b"....ftypisom....................test fixture video";
+    std::fs::write(&candidate, bytes).unwrap();
+    for bad in [
+        json!({"jobId":job.id,"localPath":"relative.mp4"}),
+        json!({"jobId":job.id,"localPath":candidate,"tabId":42}),
+        json!({"jobId":job.id,"localPath":candidate,"publish":true}),
+    ] {
+        assert_eq!(
+            call(replace, bad).await.unwrap()["kind"],
+            "invalidArguments"
+        );
+    }
+    // A name or bare task binding cannot authorize replacing the video.
+    for method in ["confirmedName", "originalUpload"] {
+        let blocked = call(replace, json!({"jobId":job.id,"localPath":candidate}));
+        let frame = receive(&mut ws, "bilibili.form").await;
+        assert_eq!(frame["tool"], inspect);
+        assert!(frame["args"]["identity"].get("videoPath").is_none());
+        send(&mut ws,"bilibili.result",json!({"requestId":frame["requestId"],"accountId":DEFAULT_ACCOUNT_ID,
+            "reply":{"sourceMatch":method,"form":{"videoReady":true,"replacement":{"available":true}}}})).await;
+        assert_eq!(blocked.await.unwrap()["code"], "sourceCheck");
+    }
+    let start = call(replace, json!({"jobId":job.id,"localPath":candidate}));
+    let frame = receive(&mut ws, "bilibili.form").await;
+    assert_eq!(frame["tool"], inspect);
+    send(&mut ws,"bilibili.result",json!({"requestId":frame["requestId"],"accountId":DEFAULT_ACCOUNT_ID,
+        "reply":{"sourceMatch":"document","form":{"videoReady":true,"replacement":{"available":true}}}})).await;
+    let frame = receive(&mut ws, "bilibili.form").await;
+    assert_eq!(frame["tool"], replace);
+    assert_eq!(frame["args"]["tabId"], 42);
+    assert_eq!(frame["args"]["verifyOnly"], false);
+    assert!(frame["args"]["sourceCheck"].get("videoPath").is_none());
+    assert!(frame["args"]["replacement"].get("videoPath").is_none());
+    let url = format!(
+        "http://{addr}/api/v1/works/{}/asset/replacement-{}",
+        work.id,
+        frame["args"]["assetToken"].as_str().unwrap()
+    );
+    assert_eq!(
+        &reqwest::get(&url).await.unwrap().bytes().await.unwrap()[..],
+        bytes
+    );
+    send(
+        &mut ws,
+        "bilibili.result",
+        json!({"requestId":frame["requestId"],"accountId":DEFAULT_ACCOUNT_ID,
+        "reply":{"status":"uploading","assetToken":frame["args"]["assetToken"],"form":snapshot}}),
+    )
+    .await;
+    assert_eq!(start.await.unwrap()["status"], "uploading");
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), 404);
+    assert_eq!(
+        db.get_work(&work.id).unwrap().common.video,
+        work.common.video
+    );
+    for good in [false, true] {
+        let check = call(
+            replace,
+            json!({"jobId":job.id,"localPath":candidate,"verifyOnly":true}),
+        );
+        let frame = receive(&mut ws, "bilibili.form").await;
+        assert_eq!(frame["args"]["verifyOnly"], true);
+        let key = if good { "replacement" } else { "sourceCheck" };
+        send(&mut ws,"bilibili.result",json!({"requestId":frame["requestId"],"accountId":DEFAULT_ACCOUNT_ID,
+            "reply":{"status":"replaced","assetToken":frame["args"]["assetToken"],"form":snapshot,"proof":frame["args"][key]}})).await;
+        let reply = check.await.unwrap();
+        let current = db.get_work(&work.id).unwrap();
+        assert_eq!(current.common.title, "Revised");
+        if good {
+            assert_eq!(reply["status"], "replaced");
+            assert_eq!(
+                std::fs::read(&current.common.video.local_path).unwrap(),
+                bytes
+            );
+            assert_eq!(std::fs::read(&video).unwrap(), b"abc");
+        } else {
+            assert_eq!(reply["code"], "replacementUnknown");
+            assert_eq!(current.common.video, work.common.video);
+        }
+    }
+    assert_eq!(
+        db.list_publish_jobs(None, Some(work.id), None, Some(10))
+            .unwrap(),
+        vec![ready]
+    );
+    server.abort();
+}

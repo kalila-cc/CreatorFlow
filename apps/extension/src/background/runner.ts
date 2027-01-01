@@ -29,6 +29,7 @@ import {
   saveExtensionSettings,
   type ExtensionSettings,
 } from "../shared/storage";
+import { BILIBILI_FORM_FIELDS, type ReviewIdentity, type ReviewRequest } from "../shared/messages";
 import { classifyBilibiliReply, queryBilibili, type BilibiliReply } from "./bilibili-query";
 import {
   AbortError,
@@ -52,6 +53,8 @@ export interface RunnerDeps {
   broadcastEvent: (event: BroadcastEvent) => void;
   syncSidePanelForTab: (tabId: number, url?: string) => Promise<void>;
   inspectActiveTab: () => Promise<{ platform: PlatformId | null; url: string }>;
+  isSidePanelBusy?: () => boolean;
+  probeLocalServer?: (url: string) => Promise<boolean>;
   // Optional hooks primarily for deterministic unit testing
   getSettings?: () => Promise<ExtensionSettings>;
   createWebSocket?: (url: string) => WebSocket;
@@ -149,7 +152,38 @@ async function defaultGetTargetWindowId(): Promise<number | undefined> {
   }
 }
 
+// Snapshot once per worker. A running worker must not advertise a new build
+// just because its files were replaced on disk before Chrome reloaded it.
+async function readBuildMarker(): Promise<string | undefined> {
+  try {
+    if (typeof chrome === "undefined" || !chrome.runtime?.getURL) return;
+    const version = chrome.runtime.getManifest().version;
+    const response = await fetch(chrome.runtime.getURL("creatorflow-build.json"), { cache: "no-store" });
+    if (!response.ok) return;
+    const { marker } = await response.json();
+    if (typeof marker === "string" && marker.startsWith(version + " CF.") &&
+        /^[\d.]+ CF\.[a-f0-9]{32}\.[a-f0-9]{64}$/.test(marker)) return marker;
+  } catch {
+    // Unmanaged or unavailable metadata must never enable maintenance commands.
+  }
+}
+
+export async function probeLocalServer(url: string): Promise<boolean> {
+  try {
+    const response = await fetch(new URL("/api/v1/health", url), {
+      cache: "no-store", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(2500),
+    });
+    if (!response.ok) return false;
+    const status = await response.json();
+    return status.appName === "CreatorFlow" && status.status === "ok";
+  } catch {
+    return false;
+  }
+}
+
 export class AccountRunnerController {
+  private readonly buildMarker = readBuildMarker();
+  private connectionAttempt = 0;
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -160,6 +194,7 @@ export class AccountRunnerController {
   private cachedSettings: ExtensionSettings | null = null;
   private queryStatus: RunnerStatusSnapshot["bilibiliQueryStatus"] = "idle";
   private readonly queries = new Map<string, AbortController>();
+  private upgradeProbe?: string;
 
   // Concurrent multi-platform active job tracking (serialized strictly per platform)
   private readonly activeRuns = new Map<string, ActiveJobRun>();
@@ -300,10 +335,23 @@ export class AccountRunnerController {
       return;
     }
 
+    // Chrome reports a refused WebSocket as an extension error even with
+    // onerror attached. While the local service is starting, wait and retry.
+    if (this.deps.probeLocalServer && isLocalQueryTarget(settings)) {
+      const attempt = ++this.connectionAttempt;
+      const ready = await this.deps.probeLocalServer(settings.localApiUrl);
+      if (attempt !== this.connectionAttempt) return;
+      if (!ready) {
+        this.emitStatus();
+        this.scheduleReconnect();
+        return;
+      }
+    }
     this.connect(settings);
   }
 
   private disconnect(): void {
+    this.connectionAttempt++;
     this.cancelBilibiliQueries();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -391,11 +439,11 @@ export class AccountRunnerController {
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
     try {
       const tab = await this.deps.inspectActiveTab();
+      const buildMarker = await this.buildMarker;
       const settings = this.cachedSettings;
       if (!settings || socket !== this.ws) return;
-      const manifestVersion =
-        (typeof chrome !== "undefined" ? chrome.runtime?.getManifest?.()?.version : undefined) ??
-        "0.2.2";
+      const manifest = typeof chrome !== "undefined" ? chrome.runtime?.getManifest?.() : undefined;
+      const marker = this.managedMarker(settings, buildMarker);
       socket.send(
         JSON.stringify({
           type,
@@ -405,13 +453,44 @@ export class AccountRunnerController {
             accountId: settings.accountId,
             platform: tab.platform,
             url: tab.url,
-            extensionVersion: manifestVersion,
+            extensionVersion: manifest?.version ?? "0.2.3",
+            ...(marker ? { managed: { marker, busy: this.upgradeBlocked(), probe: this.upgradeProbe } } : {}),
             bilibiliQuery: this.canQueryBilibili(settings),
+            bilibiliForm: this.canQueryBilibili(settings),
           },
         }),
       );
     } catch {
       // ignore transient ws send errors
+    }
+  }
+
+  private managedMarker(settings: ExtensionSettings, marker: string | undefined): string | undefined {
+    if (typeof chrome === "undefined" || !chrome.runtime?.reload || !this.canQueryBilibili(settings)) return;
+    return marker;
+  }
+
+  private upgradeBlocked(): boolean {
+    return !!(this.activeRuns.size || this.pendingProgressFrames.size || this.queries.size ||
+      this.fillFocusMutex.inFlight || this.deps.isSidePanelBusy?.());
+  }
+
+  private async handleMaintenance(type: string, payload: unknown): Promise<void> {
+    const socket = this.ws;
+    if (!socket || !payload || typeof payload !== "object") return;
+    const { clientId, accountId, marker, probe } = payload as Record<string, unknown>;
+    if (clientId !== this.clientId || accountId !== this.boundAccountId || typeof marker !== "string") return;
+    const settings = await this.loadSettings();
+    const buildMarker = await this.buildMarker;
+    // Re-check the binding after async storage access. Never evaluate a path or code from WS.
+    if (socket !== this.ws || socket.readyState !== WebSocket.OPEN ||
+        marker !== this.managedMarker(settings, buildMarker)) return;
+    if (type === "extension.checkIdle") {
+      if (typeof probe !== "string" || !/^[a-f0-9]{32}$/.test(probe)) return;
+      this.upgradeProbe = probe;
+      await this.sendHelloOrHeartbeat("extension.heartbeat");
+    } else if (type === "extension.reload" && !this.upgradeBlocked()) {
+      chrome.runtime.reload();
     }
   }
 
@@ -425,6 +504,112 @@ export class AccountRunnerController {
     for (const controller of this.queries.values()) controller.abort();
     this.queries.clear();
     this.queryStatus = "idle";
+  }
+
+  // Only an explicit read can reconnect a script in the job's original upload tab.
+  private async handleBilibiliForm(payload: unknown): Promise<void> {
+    const socket = this.ws;
+    if (!socket || !payload || typeof payload !== "object") return;
+    const { requestId, accountId, tool, args } = payload as Record<string, unknown>;
+    if (typeof accountId !== "string" || accountId !== this.boundAccountId ||
+        typeof requestId !== "string" || !requestId || requestId.length > 64) return;
+    const respond = (reply: unknown) => {
+      if (socket === this.ws && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "bilibili.result", payload: { requestId, accountId, reply } }));
+      }
+    };
+    if (tool !== "bilibili_inspect_form" && tool !== "bilibili_refill_form" && tool !== "bilibili_replace_video") return;
+    if (!args || typeof args !== "object") return respond({ error: "invalidArguments" });
+    // Older servers may request marked copies. Never send the originals in their place.
+    if (tool === "bilibili_refill_form" && "testCover" in args) return respond({ error: "invalidArguments" });
+    const { jobId, workId, tabId, work, fields, tagMode, identity, sourceCheck, replacement, verifyOnly, assetToken } = args as {
+      replacement?: ReviewIdentity; verifyOnly?: boolean; assetToken?: string;
+      jobId: string; workId: string; tabId: number; work?: Work;
+      identity?: ReviewIdentity; sourceCheck?: ReviewIdentity;
+      fields?: typeof BILIBILI_FORM_FIELDS[number][]; tagMode?: "append" | "replace";
+    };
+    if (!Number.isInteger(tabId) || tabId < 0 || !jobId || !workId) return respond({ error: "invalidArguments" });
+    if (this.activePlatformRuns.has("bilibili") || this.fillFocusMutex.inFlight) return respond({ error: "busy" });
+
+    const target = { accountId, jobId, workId };
+    const reconnect = tool === "bilibili_inspect_form" && !!identity;
+    const inspect: ReviewRequest = { type: "INSPECT_BILIBILI_FORM", ...target, ...(reconnect ? { identity } : {}) };
+    const deadline = Date.now() + 45_000;
+    const connected = async () => this.canQueryBilibili(await this.loadSettings()) &&
+      socket === this.ws && socket.readyState === WebSocket.OPEN && Date.now() < deadline;
+    try {
+      const reply = await this.fillFocusMutex.run(async () => {
+        const settings = await this.loadSettings();
+        if (!this.canQueryBilibili(settings) || socket !== this.ws) return { error: "disabled" };
+        const tab = await (this.deps.getTab ? this.deps.getTab(tabId) : chrome.tabs.get(tabId)).catch(() => null);
+        if (tab?.id !== tabId || !tab.url?.startsWith("https://member.bilibili.com/") ||
+            !isCleanUploadPageUrl(tab.url, "bilibili") || ("discarded" in tab && tab.discarded) ||
+            ("pendingUrl" in tab && tab.pendingUrl)) return { error: "pageChanged" };
+        if (tool === "bilibili_replace_video") {
+          if (work?.accountId !== accountId || work.id !== workId || !replacement || !sourceCheck ||
+              !assetToken || !/^[a-f0-9-]{36}$/.test(assetToken) || typeof verifyOnly !== "boolean" ||
+              work.common.video.fileName !== replacement.fileName ||
+              work.common.video.sizeBytes !== replacement.sizeBytes) return { error: "invalidArguments" };
+          const send = async <T,>(msg: ContentRequest) => {
+            const remaining=deadline-Date.now()-2000;
+            if (remaining<=0) throw new Error("Review transfer deadline exceeded");
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              return await Promise.race([
+                this.deps.sendToTabWithInjection<T>(tabId,msg,false),
+                new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error("Review request timeout")),remaining);}),
+              ]);
+            } finally {clearTimeout(timer);}
+          };
+          const request: ReviewRequest = { type: "REPLACE_BILIBILI_VIDEO", ...target, sourceCheck, replacement, assetToken, verifyOnly };
+          if (verifyOnly) return send(request);
+          const before = await send<{form?: { videoReady: boolean; dialogOpen: boolean; replacement?: {available: boolean} }; error?: string}>(
+            {...inspect, identity: sourceCheck});
+          if (before?.error) return before;
+          if (!before?.form?.videoReady || before.form.dialogOpen) return { error: "notReady" };
+          if (!before.form.replacement?.available) return { error: "replacementUnavailable" };
+          if (!(await connected())) return {error: "disabled"};
+          const transfer = await (this.deps.streamVideo ?? streamWorkVideoToTab)(settings, work, send, undefined, assetToken);
+          if (!transfer.ok) return { error: "transferFailed" };
+          try {
+            if (!(await connected()) || Date.now()+10_000 > deadline) return { error: "disabled" };
+            await this.focusTab(tabId);
+            if (!(await connected())) return { error: "disabled" };
+            return await send({ ...request, transferId: transfer.transferId });
+          } finally {
+            await send({type:"VIDEO_TRANSFER_ABORT", transferId: transfer.transferId}).catch(() => {});
+          }
+        }
+        const current = await this.deps.sendToTabWithInjection<{ form?: { videoReady: boolean }; error?: string }>(
+          tabId, inspect, reconnect,
+        ).catch(() => null);
+        if (!current) return { error: reconnect ? "unreachable" : "unbound" };
+        if (tool === "bilibili_inspect_form" || current?.error) return current;
+        if (!current?.form?.videoReady) return { error: "notReady" };
+        if (work?.accountId !== accountId || work.id !== workId || !Array.isArray(fields) ||
+            fields.length === 0 || fields.some(f => !BILIBILI_FORM_FIELDS.includes(f)) ||
+            new Set(fields).size !== fields.length || (tagMode !== "append" && tagMode !== "replace")) {
+          return { error: "invalidArguments" };
+        }
+        const request: ReviewRequest = { type: "REFILL_BILIBILI_FORM", ...target, fields, work, tagMode, sourceCheck };
+        if (fields.includes("cover")) {
+          const assets = await (this.deps.prepareAssets ?? prepareFillAssets)(settings, work, "bilibili", {
+            uploadCover: true, uploadVideoSmallOnly: false,
+          });
+          if (!assets.fourByThreeCoverAsset?.base64 || !assets.landscapeCoverAsset?.base64) return { error: "covers" };
+          request.fourByThreeCoverAsset = assets.fourByThreeCoverAsset;
+          request.landscapeCoverAsset = assets.landscapeCoverAsset;
+        }
+        if (!(await connected())) return { error: "disabled" };
+        await this.focusTab(tabId);
+        if (!(await connected())) return { error: "disabled" };
+        return this.deps.sendToTabWithInjection(tabId, request, false);
+      });
+      if (await connected()) respond(reply ?? { error: "unknown" });
+      else respond({ error: "unknown" });
+    } catch {
+      respond({ error: "unknown" });
+    }
   }
 
   private async handleBilibiliQuery(payload: unknown): Promise<void> {
@@ -538,6 +723,16 @@ export class AccountRunnerController {
     try {
       const parsed = JSON.parse(raw) as { type?: string; payload?: unknown };
       if (!parsed.type) return;
+      if (parsed.type === "extension.reload" || parsed.type === "extension.checkIdle") {
+        void this.handleMaintenance(parsed.type, parsed.payload).catch(() => {
+          // The server requires a new worker hello. On failure it restores the original files.
+        });
+        return;
+      }
+      if (parsed.type === "bilibili.form") {
+        void this.handleBilibiliForm(parsed.payload);
+        return;
+      }
       if (parsed.type === "bilibili.query") {
         void this.handleBilibiliQuery(parsed.payload).catch(() => {
           this.queryStatus = "error";
@@ -1051,6 +1246,7 @@ export class AccountRunnerController {
           platform,
           options: fillOptions,
           expectedDocumentId: waitResult.uploadDocumentId,
+          reviewJobId: platform === "bilibili" && job.mode === "review" ? job.id : undefined,
           coverAsset: fillAssets.coverAsset,
           fourByThreeCoverAsset: fillAssets.fourByThreeCoverAsset,
           landscapeCoverAsset: fillAssets.landscapeCoverAsset,

@@ -67,6 +67,45 @@ impl Database {
         f(&mut guard)
     }
 
+    pub fn upgrade_blocker(&self) -> AppResult<Option<(String, String)>> {
+        self.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT id, status FROM publish_jobs WHERE status IN
+                 ('queued','launching','uploading','waiting_parse','filling','publishing','ready_to_publish','needs_attention')
+                 ORDER BY created_at ASC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?)
+        })
+    }
+
+    // Online and offline upgrades must agree on the complete set of open jobs.
+    pub fn matches_idle_reviews(&self, account: &str, expected: &[String]) -> AppResult<bool> {
+        self.with_conn(|conn| Self::check_idle_reviews(conn, account, expected))
+    }
+
+    pub(crate) fn check_idle_reviews(
+        conn: &Connection,
+        account: &str,
+        expected: &[String],
+    ) -> AppResult<bool> {
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, platform, mode, status, tab_id FROM publish_jobs
+             WHERE status NOT IN ('published','failed','cancelled') ORDER BY id",
+        )?;
+        let mut rows = stmt.query([])?;
+        for id in expected {
+            let Some(row) = rows.next()? else { return Ok(false) };
+            if row.get::<_, String>(0)? != *id || row.get::<_, String>(1)? != account
+                || row.get::<_, String>(2)? != "bilibili" || row.get::<_, String>(3)? != "review"
+                || row.get::<_, String>(4)? != "ready_to_publish"
+                || !row.get::<_, Option<i64>>(5)?.is_some_and(|id| (0..=i32::MAX as i64).contains(&id)) {
+                return Ok(false);
+            }
+        }
+        Ok(!expected.is_empty() && rows.next()?.is_none())
+    }
+
     fn run_migrations(&self) -> AppResult<()> {
         self.with_conn(|conn| {
             conn.execute_batch(
@@ -1066,6 +1105,34 @@ impl Database {
 
         self.with_conn(|conn| {
             Self::insert_work_conn(conn, &work)?;
+            Ok(work)
+        })
+    }
+
+    /// The browser may take time to upload. Keep any intervening metadata edits
+    /// and refuse to switch a different source, account, tab or completed job.
+    pub(crate) fn commit_review_video(
+        &self, original: &PublishJob, before: &crate::models::VideoMeta, after: crate::models::VideoMeta,
+    ) -> AppResult<Work> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let job = tx.query_row(&format!("{} WHERE id = ?1", Self::PUBLISH_JOB_SELECT),
+                params![original.id], Self::row_to_publish_job)?;
+            let mut work = tx.query_row(
+                "SELECT id, account_id, external_id, status, common_json, platforms_json,
+                        publish_states_json, notes, created_at, updated_at FROM works WHERE id = ?1",
+                params![original.work_id], Self::row_to_work)?;
+            if job.tab_id != original.tab_id || job.account_id != original.account_id
+                || job.account_id != work.account_id || job.work_id != work.id
+                || job.platform != PlatformId::Bilibili || job.mode != PublishJobMode::Review
+                || job.status != PublishJobStatus::ReadyToPublish || &work.common.video != before
+            {
+                return Err(AppError::BadRequest("Review job or video changed".into()));
+            }
+            work.common.video = after;
+            work.updated_at = Utc::now().to_rfc3339();
+            Self::update_work_conn(&tx, &work)?;
+            tx.commit()?;
             Ok(work)
         })
     }

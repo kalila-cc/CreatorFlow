@@ -181,7 +181,7 @@ fn decode_reply(name: &str, reply: Value) -> Result<Value, Value> {
 pub(super) async fn query(state: &AppState, name: &str, args: Value) -> Result<Value, Value> {
     let (account, args) = validate(name, args)?;
     let reply = state
-        .query_bilibili(account.as_deref(), name, &args)
+        .request_bilibili(account.as_deref(), name, &args, false)
         .await?;
     decode_reply(name, reply)
 }

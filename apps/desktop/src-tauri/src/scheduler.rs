@@ -44,6 +44,7 @@ pub async fn tick_scheduler(
     state: &AppState,
     account_launching_since: &mut HashMap<String, Instant>,
 ) {
+    let Ok(_lease) = state.updates.lease() else { return };
     let db = state.db.clone();
     let jobs = match tokio::task::spawn_blocking(move || db.list_pending_scheduler_jobs()).await {
         Ok(Ok(list)) => list,

@@ -62,6 +62,8 @@ pnpm build:server
 
 安装包里已经包含 `creatorflow-server` 和 `creatorflow-mcp`，`build:mcp` / `build:server` 只在你想单独使用这两个程序时需要。
 
+以上发布命令通过 `scripts/release.mjs` 重映射 Rust 构建路径。直接运行 `cargo build` 会跳过该步骤。独立服务的安装和更新见[托管升级指南](upgrades.md)。
+
 ## Chrome 插件开发
 
 ```bash
@@ -160,6 +162,16 @@ pnpm test:rust
 # 全仓库 TypeScript 类型检查
 pnpm typecheck
 ```
+
+### 托管升级回归测试
+
+在仓库根目录运行。需要 Node.js 22.13+、两个不同的可信服务构建、已构建的扩展、Chrome for Testing 和 agent-browser。脚本使用临时浏览器配置、随机端口和独立数据库，验证重启、扩展重载、待终审任务保护和失败回退。
+
+```powershell
+node scripts/test-managed-upgrades.mjs "<服务构建 A>" "<服务构建 B>" "<Chrome for Testing 可执行文件>"
+```
+
+可用 `CF_TEST_AGENT_BROWSER` 指定可执行文件或 PowerShell 脚本。设置 `CF_TEST_RECONNECT=1` 可用模拟投稿页验证重连、移动原片后补填和连续换片。将 `CF_TEST_LEGACY_SERVER` 指向不支持保留待终审任务的旧托管服务，可验证旧服务退出后的直接升级。
 
 ## 自动构建与发布
 

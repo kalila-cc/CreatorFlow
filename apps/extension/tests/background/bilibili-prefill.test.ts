@@ -5,6 +5,7 @@ import type { BackgroundRequest, ContentRequest, PageAutomationState } from "../
 import { createTestWork } from "../fixtures/mock-work";
 
 vi.mock("../../src/background/runner", () => ({
+  probeLocalServer: async () => true,
   AccountRunnerController: class {
     async syncWithSettings() {}
   },

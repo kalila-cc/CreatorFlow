@@ -588,6 +588,8 @@ pub struct ConnectedExtensionSession {
     pub extension_version: Option<String>,
     #[serde(default)]
     pub bilibili_query: bool,
+    #[serde(default)]
+    pub bilibili_form: bool,
     pub connected_at: String,
     pub last_seen_at: String,
 }

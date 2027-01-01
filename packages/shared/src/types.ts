@@ -219,6 +219,8 @@ export interface ConnectedExtensionSession {
   platform?: PlatformId | null;
   url?: string;
   extensionVersion?: string;
+  bilibiliQuery?: boolean;
+  bilibiliForm?: boolean;
   connectedAt: string;
   lastSeenAt: string;
 }

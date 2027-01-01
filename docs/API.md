@@ -278,8 +278,15 @@ CreatorFlow 完整实现了 **Model Context Protocol (JSON-RPC 2.0)**，兼容�
 | 分类 | 工具名 | 说明 |
 | :--- | :--- | :--- |
 | **系统与状态** | `get_health` | 获取服务健康状态、版本、`ffmpeg`/`ffprobe` 可用性、作品数与 WS 客户端数 |
+| **[托管升级](upgrades.md)** | `check_updates`、`verify_installation` | 查看候选构建、阻塞任务，验证服务和扩展 |
+| | `restart_server` | 重启当前服务，保持版本不变 |
+| | `update_server`、`update_extension` | 应用指定的本地构建，重连后核验 |
+| | `reload_extension` | 重载当前扩展，保留网页 |
 | **B 站创作中心** | `bilibili_search_topics` | 按关键词查询投稿话题和活动信息 |
 | | `bilibili_recommend_tags` | 按标题、简介或两者推荐普通标签，可指定子分区 |
+| | `bilibili_inspect_form` | 读取待终审投稿页，按需重连 |
+| | `bilibili_refill_form` | 补填选定字段，返回报告和页面回读 |
+| | `bilibili_replace_video` | 更换原页的单个视频或核验进度，不新增分 P |
 | **作品 CRUD** | `list_works` | 按关键词 `q`、`status`、`platform`、`limit`、`offset` 搜索筛选作品 |
 | | `get_work` | 按 `id` 获取完整作品详情（可选附带 5 平台合规体检报告） |
 | | `create_work` | 创建多平台作品（含 `common`、`platforms` 含小红书章节开关、`notes` 与自动媒体入库） |
@@ -332,9 +339,58 @@ CreatorFlow 完整实现了 **Model Context Protocol (JSON-RPC 2.0)**，兼容�
 - `platforms.bilibili.creationStatement` 可选 `ai_generated`（含 AI 生成内容）或 `none`（内容无需标注）。更新时省略保留原值，传 `null` 清空。
 - `allowReprint: false` 会在自制稿件上勾选「内容为自制：未经作者允许，禁止转载」，可与任一创作声明同时生效。转载稿件不会勾选。页面无法确认时，`reprintRights` 步骤报警告，全自动发布会暂停。
 - `allowRemix` 控制「允许二创」，与转载权限互不影响。旧作品没有这个字段时沿用 `allowReprint`。
-- 扩展已配对、队列已开启且已登录 B 站时，可调用 `enqueue_publish_jobs`，传入 `{"workIds":["<作品 ID>"],"platforms":["bilibili"],"mode":"review"}`。**这会打开新标签页并真实上传视频**。已有上传时请在原页面使用「仅填充资料」。
+- 扩展已配对、队列已开启且已登录 B 站时，可调用 `enqueue_publish_jobs`，传入 `{"workIds":["<作品 ID>"],"platforms":["bilibili"],"mode":"review"}`。**这会打开新标签页并真实上传视频**。已有上传时请按下文补填原页，或在原页侧栏使用「仅填充资料」。
 - 侧栏一键上传与 `review` 队列会在上传期间尝试预填标题、简介和普通标签，完成后复核。话题仅选唯一同名结果，保留手动选择。封面保存结果不明时请核对页面，避免重复上传。
 - 用 `list_publish_jobs` 按 `workId` 查询并核对任务 ID。`ready_to_publish` 表示等待人工终审，投稿前请检查 `fillReport.steps` 中的警告和错误。B 站自动发布模式遇到标签、话题或版权步骤的警告也会暂停。
+
+#### B 站原页检查与补填
+
+保留 `ready_to_publish` 状态的 B 站 `review` 任务原页，用上一步的 `jobId` 定位稿件。若无法连接，检查 `tools/list` 是否列出所需工具，以及 `GET /api/v1/extensions/sessions` 中配对扩展的 `bilibiliForm` 是否为真。
+
+```json
+{"name":"bilibili_inspect_form","arguments":{"jobId":"<任务 ID>"}}
+```
+
+检查不会切换标签页。扩展重启或返回 `unbound` 时，在检查请求中加 `"reconnect":true`。查看 `result.structuredContent` 中的 `reconnected` 和 `sourceMatch`。
+
+| `sourceMatch` | 核验依据 |
+| --- | --- |
+| `originalUpload` | 原上传任务仍与该页面绑定 |
+| `content` | 页面视频与本地源文件大小及每个 4 MiB 分块的 SHA-256 一致 |
+| `document` | 页面已释放文件，同一文档的上传摘要与本地源一致且文件名匹配。刷新后失效 |
+| `confirmedName` | 用户确认了原页视频，仅核对文件名，未比对内容 |
+
+仅在返回 `sourceUnavailable` 且用户已在原页确认视频后，才可重连并传入 `confirmFileName`，须与记录的原文件名完全一致。账号、任务或视频不符时停止。遇到草稿提示、弹窗或空上传页，先核对原页，切勿刷新或重新上传。
+
+**补填前核对 `form` 中的手改内容和 `remainingTagSlots`。** 补填可能聚焦原页并覆盖所选字段，不上传视频、不保存草稿、不投稿。
+
+```json
+{"name":"bilibili_refill_form","arguments":{"jobId":"<任务 ID>","fields":["tags"],"overrides":{"tags":["数学","数列"]}}}
+```
+
+| 参数 | 用法 |
+| --- | --- |
+| `fields` | 必填，至少选一项且不重复。支持 `title`、`description`、`tags`、`topic`、`category`、`chapters`、`cover` |
+| `overrides` | 仅覆盖本次所选的非封面字段。省略时读取作品库，平台设置优先。页面改动会保留，作品库不变 |
+| `tagMode` | 仅用于 `tags`。默认 `append` 去重追加，`replace` 可能删除未列出的普通标签。两者都保留已选的其他话题 |
+
+补填 `cover` 时，作品库须同时提供 `common.covers.fourByThreePath`（4:3）和 `common.covers.landscapePath`（16:9）。`coverReady` 和 `coverPreviewPresent` 无法证明图片内容正确。
+
+核对 `fillReport.steps` 和 `form`。已完成的步骤无法自动回滚，超时或断连后先回读，勿自动重试。`update_work` 只改作品库。
+
+#### 在同一投稿页更换视频
+
+每次换片前用 `bilibili_inspect_form` 加 `"reconnect":true` 核对当前视频。仅当 `sourceMatch` 为 `content` 或 `document`、原页只有一个已就绪的视频且 `form.replacement.available` 为真时，才可换片。仅凭文件名确认不能换片。
+
+补填和换片按视频内容校验。移动文件后，作品库仍须指向可读的源文件。确认新 MP4 的绝对路径和大小（上限 512 MiB）后，调用一次。
+
+```json
+{"name":"bilibili_replace_video","arguments":{"jobId":"<任务 ID>","localPath":"D:\\Videos\\revised_v2.mp4"}}
+```
+
+**若返回 `uploading`、超时或结果不明，保留原页和扩展连接。仅用相同参数加 `"verifyOnly":true` 核验，切勿重复上传。**
+
+核验完成后，服务将新片另存到媒体库并更新作品的视频字段，保留旧片。收到 `replaced` 后，回读资料并核对双封面。换片不会保存草稿或投稿。
 
 ### 4.4 MCP Resources 与 Prompts
 

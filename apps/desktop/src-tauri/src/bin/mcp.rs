@@ -230,6 +230,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let outcome = if let Some(ref live) = live_cfg {
                 match try_forward_http(&http_client, live, &mut session_id, &payload).await {
                     ForwardResult::Handled(o) => o,
+                    ForwardResult::FallbackToLocal if creatorflow_lib::updates::contains_update_tool(&payload) => {
+                        // Do not open SQLite while a managed restart may be migrating or restoring it.
+                        McpDispatchOutcome::Response(jsonrpc_error(
+                            payload.get("id").cloned().unwrap_or(Value::Null),
+                            -32002,
+                            "Managed server unavailable. Wait for restart, then verify_installation.",
+                            None,
+                        ))
+                    }
                     ForwardResult::FallbackToLocal => {
                         let state = match local_state {
                             Some(ref s) => s,

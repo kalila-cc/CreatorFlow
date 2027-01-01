@@ -53,7 +53,7 @@ use crate::models::{
     UpdatePublishStateRequest, UploadAssetResponse, WsEvent, DEFAULT_ACCOUNT_ID,
 };
 use crate::openapi::openapi_document;
-use crate::state::AppState;
+use crate::state::{AppState, ExtensionHello};
 
 fn is_allowed_origin(origin: &HeaderValue) -> bool {
     let Ok(s) = origin.to_str() else {
@@ -232,6 +232,11 @@ async fn auth_middleware(
     }
 
     let path = req.uri().path();
+    let _lease = if path.starts_with("/api/") && path != "/api/v1/health" {
+        Some(state.updates.lease()?)
+    } else {
+        None
+    };
     if path == "/api/v1/health" || path == "/api/v1/docs" || path == "/pair" {
         return Ok(next.run(req).await);
     }
@@ -519,7 +524,11 @@ async fn stream_work_asset(
         .await
         .map_err(|e| AppError::Internal(e.to_string()))??;
 
-    let asset_path = resolve_work_asset_path(&work, &kind).await?;
+    let asset_path = if let Some(token) = kind.strip_prefix("replacement-") {
+        state.replacement_assets.resolve(&work, token)?
+    } else {
+        resolve_work_asset_path(&work, &kind).await?
+    };
     let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     stream_file_with_range(&asset_path, range_header).await
 }
@@ -1062,6 +1071,19 @@ async fn mcp_http_handler(
         }
     };
 
+    if crate::mcp::replacement::requested(&payload)
+        && (headers.contains_key(header::ORIGIN) || payload.is_array())
+    {
+        return Err(AppError::Forbidden("Video replacement requires a single, non-browser MCP request".into()));
+    }
+    if crate::updates::contains_mutation(&payload)
+        && (headers.contains_key(header::ORIGIN) || payload.is_array())
+    {
+        return Err(AppError::Forbidden(
+            "Upgrades require an individual, non-browser MCP request".into(),
+        ));
+    }
+
     let is_initialize = payload
         .get("method")
         .and_then(|v| v.as_str())
@@ -1433,10 +1455,10 @@ impl Drop for WsClientGuard {
 async fn ws_handler(ws: WebSocketUpgrade, headers: HeaderMap, State(state): State<AppState>) -> Response {
     // Browsers set Origin on WebSocket handshakes. A web page cannot opt itself
     // into receiving private queries by claiming to be an extension.
-    let extension_origin = headers.get(header::ORIGIN).is_none_or(|origin| {
-        origin.as_bytes().starts_with(b"chrome-extension://")
-    });
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state, extension_origin))
+    let chrome = headers.get(header::ORIGIN)
+        .is_some_and(|o| o.as_bytes().starts_with(b"chrome-extension://"));
+    let extension_origin = chrome || !headers.contains_key(header::ORIGIN);
+    ws.on_upgrade(move |socket| handle_ws_connection(socket, state, extension_origin, chrome))
 }
 
 async fn handle_incoming_job_progress(state: &AppState, payload: Value) {
@@ -1513,7 +1535,7 @@ async fn handle_incoming_job_progress(state: &AppState, payload: Value) {
     }
 }
 
-async fn handle_ws_connection(socket: WebSocket, state: AppState, extension_origin: bool) {
+async fn handle_ws_connection(socket: WebSocket, state: AppState, extension_origin: bool, chrome: bool) {
     state.ws_clients.fetch_add(1, Ordering::Relaxed);
     let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<WsEvent>();
     let mut guard = WsClientGuard {
@@ -1617,16 +1639,20 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, extension_orig
                                         );
                                     }
                                     let bilibili_query = extension_origin && payload["bilibiliQuery"] == true;
+                                    let bilibili_form = extension_origin && payload["bilibiliForm"] == true;
+                                    let managed = if chrome {
+                                        payload.as_object_mut().and_then(|p| p.remove("managed"))
+                                            .and_then(|v| serde_json::from_value(v).ok())
+                                    } else { None };
                                     state.broadcast("extension.heartbeat", payload);
 
                                     state.register_ws_session(
-                                        client_id.clone(),
-                                        account_id.clone(),
-                                        platform,
-                                        url,
-                                        ext_version,
+                                        client_id,
                                         direct_tx.clone(),
-                                        bilibili_query,
+                                        ExtensionHello {
+                                            account_id, platform, url, extension_version: ext_version,
+                                            bilibili_query, bilibili_form, managed,
+                                        },
                                     );
                                 }
                                 "bilibili.result" => {

@@ -1,3 +1,4 @@
+import { captureBilibiliPicker } from "../shared/bilibili-picker";
 import {
   detectPlatformFromUrl,
   PLATFORM_IDS,
@@ -36,6 +37,7 @@ import {
 import {
   AccountRunnerController,
   handlePairingTabIfMatched,
+  probeLocalServer,
   RUNNER_KEEPALIVE_ALARM,
 } from "./runner";
 import { runUploadThenWaitForReady, startBilibiliPrefill } from "./upload-wait";
@@ -182,8 +184,16 @@ async function sendToTabWithInjection<TResponse>(
   message: ContentRequest,
   injectIfMissing = true,
 ): Promise<TResponse> {
+  const review = message.type === "INSPECT_BILIBILI_FORM" || message.type === "REFILL_BILIBILI_FORM" || message.type === "REPLACE_BILIBILI_VIDEO" || message.type.startsWith("VIDEO_TRANSFER_");
+  const send = () => review
+    ? chrome.tabs.sendMessage(tabId, message, { frameId: 0 })
+    : chrome.tabs.sendMessage(tabId, message);
   try {
-    return (await chrome.tabs.sendMessage(tabId, message)) as TResponse;
+    const result = await send();
+    if (result == null && message.type === "INSPECT_BILIBILI_FORM" && message.identity) {
+      throw new Error("Receiving end does not exist");
+    }
+    return result as TResponse;
   } catch (err) {
     if (!injectIfMissing) throw err;
     const msg = err instanceof Error ? err.message : String(err);
@@ -196,7 +206,7 @@ async function sendToTabWithInjection<TResponse>(
         files: ["content.js"],
       });
       await new Promise((r) => setTimeout(r, 120));
-      return (await chrome.tabs.sendMessage(tabId, message)) as TResponse;
+      return (await send()) as TResponse;
     }
     throw err;
   }
@@ -247,7 +257,10 @@ async function inspectActiveTab(): Promise<ActiveTabInfo> {
   };
 }
 
+let activePanelOperations = 0;
 const runner = new AccountRunnerController({
+  probeLocalServer,
+  isSidePanelBusy: () => activePanelOperations > 0,
   sendToTabWithInjection,
   broadcastEvent,
   syncSidePanelForTab,
@@ -270,6 +283,7 @@ interface SidePanelPipelineRun {
 const activeSidePanelPipelines = new Map<number, SidePanelPipelineRun>();
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  void chrome.storage?.local?.remove?.("review:" + tabId).catch(() => {});
   const existing = activeSidePanelPipelines.get(tabId);
   if (existing && !existing.abortController.signal.aborted) {
     existing.abortController.abort();
@@ -597,6 +611,50 @@ async function handleMessage(
   sender?: chrome.runtime.MessageSender,
 ): Promise<unknown> {
   switch (request.type) {
+    case "BG_REVIEW_PICKER": {
+      const tabId=sender?.tab?.id;
+      const fail={picker:"invalid"};
+      if (!sender || tabId==null || sender.frameId!==0 || !sender.documentId || !sender.url ||
+          !/^https:\/\/member\.bilibili\.com\/platform\/upload\/video(?:\/frame)?\/?(?:\?|$)/.test(sender.url) ||
+          new URL(sender.url).searchParams.has("aid") || !/^[a-f0-9-]{36}$/.test(request.nonce)) return fail;
+      const key="review:"+tabId;
+      const entry=(await chrome.storage.local.get(key))[key];
+      if (!entry?.proof || entry.jobId!==request.target.jobId || entry.workId!==request.target.workId ||
+          entry.accountId!==request.target.accountId || entry.documentId!==sender.documentId) return fail;
+      const [answer]=await chrome.scripting.executeScript({
+        target:{tabId,documentIds:[sender.documentId]},world:"MAIN",
+        func:captureBilibiliPicker,args:[request.nonce],
+      });
+      return {picker:answer?.result ?? "invalid"};
+    }
+    case "BG_REVIEW_PROOF": {
+      // Both the tab and document are attested by Chrome, never chosen by MCP.
+      const id = sender?.tab?.id;
+      if (id == null || sender?.frameId !== 0 || !sender.documentId ||
+          !sender.url?.startsWith("https://member.bilibili.com/platform/upload/video")) return { error: "pageChanged" };
+      const key = "review:" + id;
+      const { jobId, accountId, workId } = request.target;
+      const binding = { documentId: sender.documentId, jobId, accountId, workId };
+      if (request.proof === null) {
+        await chrome.storage.local.remove(key);
+        return {};
+      }
+      if (request.proof) {
+        await chrome.storage.local.set({ [key]: { ...binding, proof: request.proof } });
+        return {};
+      }
+      const entry = (await chrome.storage.local.get(key))[key];
+      if (!entry) return {};
+      if (entry.jobId !== jobId || entry.accountId !== accountId || entry.workId !== workId) {
+        return { error: "pageChanged" };
+      }
+      // A reload invalidates the document proof. Keep the old hashes only
+      // as a veto against a different local file, never as proof of this page.
+      if (entry.documentId !== sender.documentId) {
+        return entry.proof ? { previousProof: entry.proof } : { error: "pageChanged" };
+      }
+      return { proof: entry.proof };
+    }
     case "BG_HEALTH_CHECK": {
       const settings = await getExtensionSettings();
       return checkApiHealth(settings);
@@ -1265,10 +1323,16 @@ chrome.runtime.onMessage.addListener((message: BackgroundRequest, sender, sendRe
   if (!message || typeof message.type !== "string" || !message.type.startsWith("BG_")) {
     return false;
   }
+  const blocksUpgrade = ["BG_TRIGGER_FILL", "BG_UPLOAD_VIDEO", "BG_UPLOAD_AND_FILL",
+    "BG_FILL_BILIBILI_CHAPTERS"].includes(message.type);
+  if (blocksUpgrade) activePanelOperations++;
   handleMessage(message, sender)
     .then((result) => sendResponse(result))
     .catch((err) => {
       sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    })
+    .finally(() => {
+      if (blocksUpgrade) activePanelOperations--;
     });
   return true;
 });

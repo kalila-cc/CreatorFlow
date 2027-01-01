@@ -211,7 +211,7 @@ async function toggleBccCheckbox(labelEl: HTMLElement, desiredChecked: boolean):
  * with `双比例同步改动` (`.sync-checkbox`) unchecked so distinct aspect covers never overwrite each other.
  */
 async function fillBilibiliCoverModal(
-  ctx: FillContext,
+  ctx: BilibiliFillContext,
   doc: Document,
 ): Promise<{ handled: boolean; result?: { status: "success" | "warning" | "skipped"; message: string; selectorUsed?: string } }> {
   // Respect explicit user custom coverInput selector if configured
@@ -319,6 +319,10 @@ async function fillBilibiliCoverModal(
     }
   }
 
+  if (ctx.review && modal.querySelector(".sync-checkbox.bcc-checkbox-checked")) {
+    return { handled: true, result: { status: "warning", message: "双比例仍在联动，未写入封面，请手动检查" } };
+  }
+
   const uploadToCanvasSlot = async (
     canvasSelector: string,
     asset: BinaryAssetPayload,
@@ -335,6 +339,7 @@ async function fillBilibiliCoverModal(
       }
     }
 
+    if (ctx.review && !canvasBox?.parentElement?.classList.contains("active")) return false;
     const input =
       modal!.querySelector<HTMLInputElement>('.cover-upload input[type="file"]') ??
       modal!.querySelector<HTMLInputElement>('input[type="file"]');
@@ -361,7 +366,7 @@ async function fillBilibiliCoverModal(
 
   // 4. Switch to 16:9 canvas (`#editor_16_9`) and upload 16:9 cover
   let uploaded16x9 = false;
-  if (landscapeAsset) {
+  if (landscapeAsset && (uploaded4x3 || !ctx.review)) {
     uploaded16x9 = await uploadToCanvasSlot("#editor_16_9, .editor_16_9", landscapeAsset);
   }
 
@@ -652,11 +657,12 @@ type MetadataField = "title" | "description" | "tags";
 export interface BilibiliFillContext extends FillContext {
   // Present only for a form that was available during the same upload.
   bilibiliEdits?: Set<MetadataField>;
+  review?: { fields: ReadonlySet<string>; appendTags: boolean; assertCurrent: () => void };
 }
 
-function metadata(ctx: FillContext, doc: Document) {
+function metadata(ctx: BilibiliFillContext, doc: Document) {
   const resolved = resolvePlatformPayload(ctx.work, PLATFORM_ID, { tagPlacement: ctx.options.tagPlacement });
-  const topic = ctx.options.fillExtra
+  const topic = (ctx.review ? ctx.review.fields.has("topic") : ctx.options.fillExtra)
     ? ctx.work.platforms.bilibili.activityTag?.trim().replace(/^#|#$/g, "").trim()
     : undefined;
   const currentTopic = queryDeep(".tag-pre-wrp .topic-icon", doc);
@@ -665,6 +671,27 @@ function metadata(ctx: FillContext, doc: Document) {
   const normalTags = resolved.tags.filter((tag) => tag !== topic && tag !== selected);
   const tags = normalTags.slice(0, topic || currentTopic ? 9 : 10);
   return { ...resolved, tags, topic, omitted: normalTags.slice(tags.length) };
+}
+
+export function readBilibiliForm(doc: Document) {
+  const title = queryDeep<HTMLInputElement>(liveTitleSelector, doc);
+  const description = queryDeep<HTMLElement>(liveDescriptionSelector, doc);
+  const container = queryDeep(".tag-input-wrp .tag-pre-wrp", doc);
+  const chips = Array.from(container?.querySelectorAll(".label-item-v2-container") ?? []);
+  const label = (el: Element) => normalizeText((el.querySelector(".label-item-v2-content") ?? el).textContent);
+  const topic = chips.find(el => el.querySelector(".topic-icon"));
+  const chapterControl = queryAllDeep<HTMLElement>(".player-setting-wrp", doc)
+    .find(el => normalizeText(el.textContent).includes("章节管理"));
+  return {
+    chapterControlText: chapterControl ? normalizeText(chapterControl.textContent).slice(0, 120) : null,
+    title: title?.value ?? null,
+    coverPreviewPresent: !!queryDeep(".cover-slot .cover-img", doc),
+    description: description ? editorValue(description) : null,
+    category: queryDeep(".video-human-type .select-controller", doc)?.textContent?.trim() ?? null,
+    tags: container ? chips.filter(el => !el.querySelector(".topic-icon")).map(label) : null,
+    topic: topic ? label(topic) : null,
+    remainingTagSlots: container ? Math.max(0, 10 - chips.length) : null,
+  };
 }
 
 function defaultTitle(value: string, ctx: FillContext) {
@@ -699,7 +726,7 @@ export async function prefillBilibiliMetadata(
   if (!signal.aborted && ctx.options.fillDescription && resolved.description && enabled("description")) {
     const editor = queryAllDeep<HTMLElement>(liveDescriptionSelector, doc).find((el) =>
       isElementVisible(el) && !el.matches('[readonly], [disabled], [contenteditable="false"]'));
-    if (editor && !editorValue(editor)) setRichTextValue(editor, resolved.description);
+    if (editor && !editorValue(editor)) setRichTextValue(editor, resolved.description, { skipPaste: true, readValue: editorValue });
   }
   if (ctx.options.fillTags && resolved.tags.length && enabled("tags")) {
     await fillBilibiliLiveTags(doc, resolved.tags, signal, ctx.bilibiliEdits);
@@ -732,6 +759,7 @@ async function fillBilibiliLiveTags(
   desiredTags: string[],
   signal?: AbortSignal,
   edits?: Set<MetadataField>,
+  appendOnly = false,
 ): Promise<{
   handled: boolean;
   result?: { status: "success" | "warning"; message: string; selectorUsed?: string };
@@ -796,7 +824,7 @@ async function fillBilibiliLiveTags(
   if (interrupted() || tagInput.value.trim()) return stopped();
 
   // 1. Remove stale auto-generated chips not in our desired tag list
-  for (const chip of signal ? [] : getChips()) {
+  for (const chip of signal || appendOnly ? [] : getChips()) {
     if (interrupted()) return stopped();
     if (!seen.has(chip.text) && !chip.el.querySelector(".topic-icon")) {
       const closeBtn = chip.el.querySelector<Element>("svg.close, .close");
@@ -1237,6 +1265,9 @@ export const bilibiliAdapter: PlatformAdapter = {
       label: string,
       fn: Parameters<typeof runStep>[2],
     ) => {
+      // Refill is an allowlist, not the sidebar's broad "extra" switch.
+      if (ctx.review && !ctx.review.fields.has(step)) return;
+      ctx.review?.assertCurrent();
       const res = await runStep(step, label, fn, ctx.onStepProgress);
       steps.push(res);
       return res;
@@ -1252,11 +1283,15 @@ export const bilibiliAdapter: PlatformAdapter = {
     // An unfinished dual-cover dialog blocks the topic picker. Open it last
     // unless already open. Legacy pages retain their original order.
     const fillCover = () => executeStep("cover", "上传封面 (4:3 + 16:9)", async () => {
+      if (ctx.review && !queryDeep(".cover-slot", doc)) {
+        return { status: "warning", message: "找不到双封面编辑入口，未改动封面" };
+      }
       const liveRes = await fillBilibiliCoverModal(ctx, doc);
       if (liveRes.handled && liveRes.result) {
         return liveRes.result;
       }
 
+      if (ctx.review) return { status: "warning", message: "未确认双封面编辑器，已停止" };
       const coverAsset =
         ctx.landscapeCoverAsset ??
         ctx.fourByThreeCoverAsset ??
@@ -1625,6 +1660,13 @@ export const bilibiliAdapter: PlatformAdapter = {
       };
     });
 
+    // Reserve the topic slot before appending to manually edited tags.
+    const fillTopic = () => executeStep("topic", "选择投稿话题", async () => resolved.topic
+      ? fillBilibiliTopic(doc, resolved.topic)
+      : { status: "warning", message: "未配置话题，保留原有选择" });
+    const topicFirst = ctx.review?.appendTags && ctx.review.fields.has("topic");
+    if (topicFirst) await fillTopic();
+
     // 6. Tags (max 10; live Bilibili chip verification + `.hot-tag-item` fallback for 话题专用 tags)
     await executeStep("tags", "填充稿件标签", async () => {
       if (!ctx.options.fillTags) {
@@ -1643,9 +1685,16 @@ export const bilibiliAdapter: PlatformAdapter = {
       if (customTags.length === 0) {
         const controller = new AbortController();
         const edits = ctx.bilibiliEdits ?? watchBilibiliEdits(doc, controller.signal);
-        const liveTagRes = await fillBilibiliLiveTags(doc, resolved.tags, undefined, edits)
+        const liveTagRes = await fillBilibiliLiveTags(doc, resolved.tags, undefined, edits, ctx.review?.appendTags)
           .finally(() => controller.abort());
         if (liveTagRes.handled && liveTagRes.result) {
+          if (ctx.review && !ctx.review.appendTags) {
+            const extra = readBilibiliForm(doc).tags?.filter(tag => !resolved.tags.includes(tag));
+            if (extra?.length) return {
+              ...liveTagRes.result, status: "warning", message: liveTagRes.result.message +
+                "，仍有未移除标签：" + extra.join("、") + budgetNote,
+            };
+          }
           if (budgetNote) return {
             ...liveTagRes.result, status: "warning", message: liveTagRes.result.message + budgetNote,
           };
@@ -1653,6 +1702,7 @@ export const bilibiliAdapter: PlatformAdapter = {
         }
       }
 
+      if (ctx.review) return { status: "warning", message: "未确认标签控件，保留页面标签" };
       const match = await findControl<HTMLInputElement>({
         platform: PLATFORM_ID,
         fieldKey: "tags",
@@ -1692,10 +1742,7 @@ export const bilibiliAdapter: PlatformAdapter = {
       };
     });
 
-    if (resolved.topic) {
-      const topic = resolved.topic;
-      await executeStep("topic", "选择投稿话题", () => fillBilibiliTopic(doc, topic));
-    }
+    if (!topicFirst && (resolved.topic || ctx.review?.fields.has("topic"))) await fillTopic();
 
     // 7. Description (max 2000)
     await executeStep("description", "填充稿件简介", async () => {
@@ -1742,7 +1789,14 @@ export const bilibiliAdapter: PlatformAdapter = {
       if (ctx.bilibiliEdits?.has("description") || (ctx.bilibiliEdits && current)) {
         return { status: "warning", message: "保留上传期间的简介改动，请核对", selectorUsed: match.selector };
       }
-      setRichTextValue(match.element, resolved.description);
+      // Quill may delete the previous selection after the paste event returns.
+      // Use a single edit path and verify again after the editor has settled.
+      setRichTextValue(match.element, resolved.description, { skipPaste: true, readValue: editorValue });
+      await sleep(isDomEngineFastMode() ? 15 : 650);
+      const expected = resolved.description.replace(/\r\n/g, "\n").replace(/\u00a0/g, " ").trim();
+      if (!match.element.isConnected || editorValue(match.element) !== expected) {
+        return { status: "warning", message: "简介回读与预期不一致，请核对。未重复写入", selectorUsed: match.selector };
+      }
       return {
         status: "success",
         message: `已填入简介（${resolved.description.length} 字）`,

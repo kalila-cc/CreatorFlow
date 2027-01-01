@@ -20,6 +20,8 @@ use crate::models::{
 use crate::state::AppState;
 
 mod bilibili;
+mod bilibili_form;
+pub(crate) mod replacement;
 
 pub const MCP_PROTOCOL_LATEST: &str = "2025-03-26";
 pub const MCP_PROTOCOL_FALLBACK: &str = "2024-11-05";
@@ -698,7 +700,7 @@ pub fn validate_work_for_platform(work: &Work, platform: PlatformId) -> Validati
                 "B站选择「转载」类型时必须填写转载来源".into(),
             );
         }
-        if cfg.category.first().map_or(true, |p| p.trim().is_empty()) {
+        if cfg.category.first().is_none_or(|p| p.trim().is_empty()) {
             push(
                 "BILIBILI_CATEGORY_INCOMPLETE",
                 "category",
@@ -994,9 +996,22 @@ async fn handle_tools_call(
         .cloned()
         .unwrap_or_else(|| json!({}));
 
+    if crate::updates::is_tool(name) {
+        return Ok(match crate::updates::call(state, name, args).await {
+            Ok(data) => tool_ok(data),
+            Err(err) => tool_err(err.to_string()),
+        });
+    }
+    let Ok(_lease) = state.updates.lease() else {
+        return Ok(tool_err("Upgrade in progress. Reconnect and verify_installation."));
+    };
     let outcome: AppResult<Value> = match name {
-        bilibili::SEARCH | bilibili::TAGS => {
-            return Ok(match bilibili::query(state, name, args).await {
+        bilibili::SEARCH | bilibili::TAGS | bilibili_form::INSPECT | bilibili_form::REFILL | replacement::TOOL => {
+            let result = match name {
+                bilibili_form::INSPECT | bilibili_form::REFILL | replacement::TOOL => bilibili_form::call(state, name, args).await,
+                _ => bilibili::query(state, name, args).await,
+            };
+            return Ok(match result {
                 Ok(data) => tool_ok(data),
                 Err(error) => {
                     let mut result = tool_err(error.to_string());
@@ -1864,8 +1879,17 @@ pub fn mcp_tools_catalog() -> Value {
         self-made 禁止转载 declaration (original works only; it can be combined with any creation statement). \
         allowRemix controls 允许二创 and falls back to allowReprint when omitted.";
     json!([
+        crate::updates::tool("check_updates"),
+        crate::updates::tool("verify_installation"),
+        crate::updates::tool("update_server"),
+        crate::updates::tool("restart_server"),
+        crate::updates::tool("update_extension"),
+        crate::updates::tool("reload_extension"),
         bilibili::search_tool(),
         bilibili::tags_tool(),
+        bilibili_form::inspect_tool(),
+        bilibili_form::refill_tool(),
+        replacement::tool(),
         {
             "name": "get_health",
             "description": "Get CreatorFlow server health, version, ffmpeg/ffprobe availability, works count, and active WebSocket clients.",

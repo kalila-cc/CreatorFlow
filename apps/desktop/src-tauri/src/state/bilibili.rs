@@ -34,11 +34,12 @@ fn browser_error(message: &str) -> Value {
 }
 
 impl AppState {
-    pub(crate) async fn query_bilibili(
+    pub(crate) async fn request_bilibili(
         &self,
         account_id: Option<&str>,
         tool: &str,
         args: &Value,
+        form: bool,
     ) -> Result<Value, Value> {
         let db = self.db.clone();
         let accounts = tokio::task::spawn_blocking(move || db.list_accounts())
@@ -68,6 +69,9 @@ impl AppState {
                     "有多个匹配的浏览器，请指定 accountId。同一创流账号请只连接一个 Chrome 配置。",
                 ));
             }
+            if form && !session.info.bilibili_form {
+                return Err(browser_error("当前 Chrome 扩展不支持原页操作，请更新扩展。"));
+            }
             let id = Uuid::new_v4().to_string();
             let guard = Pending {
                 queries: Arc::downgrade(queries),
@@ -83,7 +87,7 @@ impl AppState {
             session
                 .tx
                 .send(WsEvent::new(
-                    "bilibili.query",
+                    if form { "bilibili.form" } else { "bilibili.query" },
                     json!({
                         "requestId": guard.id, "accountId": session.info.account_id,
                         "tool": tool, "args": args,
@@ -92,10 +96,12 @@ impl AppState {
                 .map_err(|_| offline())?;
             guard
         };
-        tokio::time::timeout(Duration::from_secs(16), rx)
-            .await
-            .map_err(|_| browser_error("浏览器查询超时，请检查 Chrome 与 B 站连接。"))?
-            .map_err(|_| browser_error("查询已中断，请检查浏览器连接和配对账号。"))
+        match tokio::time::timeout(Duration::from_secs(if form { 50 } else { 16 }), rx).await {
+            Ok(Ok(reply)) => Ok(reply),
+            _ if form => Err(browser_error("原页操作超时或连接中断，结果未知。请先核对页面，勿自动重试。")),
+            Err(_) => Err(browser_error("浏览器查询超时，请检查 Chrome 与 B 站连接。")),
+            _ => Err(browser_error("查询已中断，请检查浏览器连接和配对账号。")),
+        }
     }
 
     pub(crate) fn resolve_bilibili_query(

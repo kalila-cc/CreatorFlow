@@ -66,15 +66,28 @@ impl AppConfig {
     }
 }
 
+pub(crate) struct ExtensionHello {
+    pub account_id: Option<String>,
+    pub platform: Option<PlatformId>,
+    pub url: Option<String>,
+    pub extension_version: Option<String>,
+    pub bilibili_query: bool,
+    pub bilibili_form: bool,
+    pub managed: Option<crate::updates::Worker>,
+}
+
 #[derive(Clone)]
 pub struct ConnectedExtensionEntry {
     pub info: ConnectedExtensionSession,
+    pub(crate) managed: Option<crate::updates::Worker>,
     pub tx: mpsc::UnboundedSender<WsEvent>,
     queries: Option<Arc<bilibili::PendingQueries>>,
 }
 
 #[derive(Clone)]
 pub struct AppState {
+    pub updates: Arc<crate::updates::Updates>,
+    pub(crate) replacement_assets: crate::mcp::replacement::Assets,
     pub db: Database,
     pub db_path: PathBuf,
     pub ws_tx: broadcast::Sender<WsEvent>,
@@ -113,6 +126,8 @@ impl AppState {
             .unwrap_or_default();
 
         Ok(Self {
+            updates: Arc::default(),
+            replacement_assets: Default::default(),
             db,
             db_path: config.db_path.clone(),
             ws_tx,
@@ -170,19 +185,21 @@ impl AppState {
         extension_version: Option<String>,
         tx: mpsc::UnboundedSender<WsEvent>,
     ) {
-        self.register_ws_session(client_id, account_id, platform, url, extension_version, tx, false);
+        self.register_ws_session(client_id, tx, ExtensionHello {
+            account_id, platform, url, extension_version,
+            bilibili_query: false, bilibili_form: false, managed: None,
+        });
     }
 
     pub(crate) fn register_ws_session(
         &self,
         client_id: String,
-        account_id: Option<String>,
-        platform: Option<PlatformId>,
-        url: Option<String>,
-        extension_version: Option<String>,
         tx: mpsc::UnboundedSender<WsEvent>,
-        bilibili_query: bool,
+        hello: ExtensionHello,
     ) {
+        let ExtensionHello {
+            account_id, platform, url, extension_version, bilibili_query, bilibili_form, managed,
+        } = hello;
         let now = Utc::now().to_rfc3339();
         let resolved_account = account_id
             .map(|s| s.trim().to_string())
@@ -205,6 +222,7 @@ impl AppState {
             map.insert(
                 client_id.clone(),
                 ConnectedExtensionEntry {
+                    managed,
                     info: ConnectedExtensionSession {
                         client_id,
                         account_id: resolved_account,
@@ -212,6 +230,7 @@ impl AppState {
                         url,
                         extension_version,
                         bilibili_query: query_capable,
+                        bilibili_form: query_capable && bilibili_form,
                         connected_at,
                         last_seen_at: now,
                     },

@@ -109,6 +109,8 @@ export interface HealthCheckResult {
 
 /** Messages handled by the MV3 Background Service Worker */
 export type BackgroundRequest =
+  | { type: "BG_REVIEW_PICKER"; target: ReviewTarget; nonce: string }
+  | { type: "BG_REVIEW_PROOF"; target: ReviewTarget; proof?: Pick<ReviewIdentity, "sizeBytes" | "hashes" | "blockSize"> | null }
   | { type: "BG_HEALTH_CHECK" }
   | { type: "BG_TEST_CONNECTION"; settings: ExtensionSettings }
   | { type: "BG_LIST_WORKS"; params?: WorksQueryParams }
@@ -168,7 +170,39 @@ export type BackgroundRequest =
   | { type: "BG_GET_RUNNER_STATUS" };
 
 /** Messages handled by the Content Script */
+export const BILIBILI_FORM_FIELDS = ["title", "description", "tags", "topic", "category", "chapters", "cover"] as const;
+export type BilibiliFormField = typeof BILIBILI_FORM_FIELDS[number];
+export interface ReviewTarget {
+  jobId: string;
+  workId: string;
+  accountId: string;
+}
+
+export interface ReviewIdentity {
+  fileName?: string | null;
+  sizeBytes: number;
+  blockSize: number;
+  hashes: string[];
+  confirmed: boolean;
+}
+
+export type ReviewRequest = ReviewTarget & (
+  | { type: "INSPECT_BILIBILI_FORM"; identity?: ReviewIdentity }
+  | { type: "REPLACE_BILIBILI_VIDEO"; sourceCheck: ReviewIdentity; replacement: ReviewIdentity;
+      assetToken: string; transferId?: string; verifyOnly: boolean }
+  | {
+      type: "REFILL_BILIBILI_FORM";
+      sourceCheck?: ReviewIdentity;
+      work: Work;
+      fields: BilibiliFormField[];
+      tagMode: "append" | "replace";
+      fourByThreeCoverAsset?: SerializedBinaryAsset | null;
+      landscapeCoverAsset?: SerializedBinaryAsset | null;
+    }
+);
+
 export type ContentRequest =
+  | ReviewRequest
   | {
       type: "PREFILL_BILIBILI";
       runId: string;
@@ -214,6 +248,7 @@ export type ContentRequest =
     }
   | {
       type: "EXECUTE_FILL";
+      reviewJobId?: string;
       runId: string;
       work: Work;
       platform: PlatformId;
@@ -269,6 +304,12 @@ export type BroadcastEvent =
 export type ApiResponse<T> = { ok: true; data: T } | { ok: false; error: string };
 
 export interface BackgroundResponseMap {
+  BG_REVIEW_PICKER: { picker: string };
+  BG_REVIEW_PROOF: {
+    error?: string;
+    proof?: Pick<ReviewIdentity, "sizeBytes" | "hashes" | "blockSize">;
+    previousProof?: Pick<ReviewIdentity, "sizeBytes" | "hashes" | "blockSize">;
+  };
   BG_HEALTH_CHECK: HealthCheckResult;
   BG_TEST_CONNECTION: HealthCheckResult;
   BG_LIST_WORKS: ApiResponse<WorksListResponse>;
